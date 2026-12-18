@@ -1,0 +1,184 @@
+@import "tailwindcss";
+
+:root {
+  --wf-bg: #f8f8f8;
+  --wf-surface: #fdfdfd;
+  --wf-surface-elevated: #ffffff;
+  --wf-subtle: #f1f1f2;
+  --wf-border: #e6e6e8;
+  --wf-border-strong: #d4d4d8;
+  --wf-fg: #121212;
+  --wf-fg-secondary: #3f3f46;
+  --wf-muted: #5c5c63;
+
+  --wf-primary: #1f1f22;
+  --wf-primary-hover: #333338;
+  --wf-primary-fg: #ffffff;
+
+  --wf-gain: #2d703b;
+  --wf-gain-bg: #e8f3eb;
+  --wf-gain-border: #bddbc6;
+
+  --wf-loss: #b3261e;
+  --wf-loss-bg: #fbe8e6;
+  --wf-loss-border: #f0c2bd;
+
+  --wf-warn: #8a5a12;
+  --wf-warn-bg: #f8eedb;
+  --wf-warn-border: #e8cea0;
+
+  --wf-gold: #aa8c3e;
+  --wf-gold-bg: #f7f2e4;
+
+  --wf-chart-equities: #4f6b92;
+  --wf-chart-etfs: #aa8c3e;
+  --wf-chart-bonds: #7d6aa8;
+  --wf-chart-crypto: #b74583;
+  --wf-chart-cash: #357941;
+  --wf-chart-realestate: #2f5b73;
+
+  --wf-shadow-card:
+    0 0 0 0.5px rgba(18, 18, 18, 0.05),
+    0 1px 2px rgba(18, 18, 18, 0.03),
+    0 8px 24px -12px rgba(18, 18, 18, 0.08);
+  --wf-shadow-overlay:
+    0 0 0 0.5px rgba(18, 18, 18, 0.08),
+    0 16px 40px -12px rgba(18, 18, 18, 0.2);
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --wf-bg: #0f0f10;
+  --wf-surface: #18181b;
+  --wf-surface-elevated: #202024;
+  --wf-subtle: #242429;
+  --wf-border: #2a2a30;
+  --wf-border-strong: #3c3c44;
+  --wf-fg: #f4f4f5;
+  --wf-fg-secondary: #d4d4d8;
+  --wf-muted: #9b9ba4;
+
+  --wf-primary: #f4f4f5;
+  --wf-primary-hover: #e4e4e7;
+  --wf-primary-fg: #111113;
+
+  --wf-gain: #86c09c;
+  --wf-gain-bg: #13261b;
+  --wf-gain-border: #264834;
+
+  --wf-loss: #f08a7e;
+  --wf-loss-bg: #2c1513;
+  --wf-loss-border: #562821;
+
+  --wf-warn: #e8b262;
+  --wf-warn-bg: #271c0b;
+  --wf-warn-border: #4e3916;
+
+  --wf-gold: #d4b66a;
+  --wf-gold-bg: #262114;
+
+  --wf-chart-equities: #8ea6cf;
+  --wf-chart-etfs: #d4b66a;
+  --wf-chart-bonds: #b2a3d9;
+  --wf-chart-crypto: #db7fae;
+  --wf-chart-cash: #86c09c;
+  --wf-chart-realestate: #6ba1bd;
+
+  --wf-shadow-card:
+    0 0 0 0.5px rgba(255, 255, 255, 0.06),
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 14px 32px -12px rgba(0, 0, 0, 0.55);
+  --wf-shadow-overlay:
+    0 0 0 0.5px rgba(255, 255, 255, 0.08),
+    0 20px 48px -12px rgba(0, 0, 0, 0.72);
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: var(--wf-bg);
+  color: var(--wf-fg);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.wf-card {
+  background-color: var(--wf-surface);
+  border: 1px solid var(--wf-border);
+  box-shadow: var(--wf-shadow-card);
+  border-radius: 1rem;
+}
+
+.wf-btn-primary {
+  background-color: var(--wf-primary);
+  color: var(--wf-primary-fg);
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.wf-btn-primary:hover:not(:disabled) {
+  background-color: var(--wf-primary-hover);
+}
+
+.wf-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wf-btn-secondary {
+  background-color: var(--wf-surface-elevated);
+  color: var(--wf-fg);
+  border: 1px solid var(--wf-border-strong);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.wf-btn-secondary:hover:not(:disabled) {
+  background-color: var(--wf-subtle);
+}
+
+.wf-btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wf-input {
+  background-color: var(--wf-surface-elevated);
+  color: var(--wf-fg);
+  border: 1px solid var(--wf-border-strong);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.wf-input:focus {
+  outline: none;
+  border-color: var(--wf-gold);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wf-gold) 22%, transparent);
+}
+
+.wf-gain-pill {
+  background-color: var(--wf-gain-bg);
+  color: var(--wf-gain);
+  border: 1px solid var(--wf-gain-border);
+}
+
+.wf-loss-pill {
+  background-color: var(--wf-loss-bg);
+  color: var(--wf-loss);
+  border: 1px solid var(--wf-loss-border);
+}
+
+.wf-warn-pill {
+  background-color: var(--wf-warn-bg);
+  color: var(--wf-warn);
+  border: 1px solid var(--wf-warn-border);
+}
