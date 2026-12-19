@@ -1,55 +1,64 @@
 {
   "name": "wealthfolio",
   "version": "3.14.0",
-  "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",
-  "description": "Local-first private investment & portfolio tracker adapted from Wealthfolio, featuring net worth analytics, multi-account holdings, cost-basis & drift tracking, activity ledger with CSV/JSON import-export, financial goals & rebalancing calculator, on-demand Nimi AI Portfolio Analyst, and cross-app portfolio & ezBookkeeping integration.",
+  "license": "AGPL-3.0-or-later",
+  "description": "Wealthfolio — real upstream Rust Axum + SQLite/Diesel + React/Vite private portfolio & investment tracker packaged as a native Nimi Desktop app with an on-demand Nimi AI Portfolio Analyst and cross-app portfolio & ezBookkeeping ledger integration.",
   "author": "Ayoub Fadil (afadil) and Wealthfolio contributors; Nimi adaptation contributors",
   "homepage": "https://github.com/nimiplatform/wealthfolio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nimiplatform/wealthfolio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nimiplatform/wealthfolio/issues"
+  },
   "packageManager": "pnpm@10.34.9",
   "engines": {
     "node": ">=24.24.0 <25.0.0",
     "pnpm": ">=10.34.9"
   },
+  "main": "dist-electron/main.js",
+  "workspaces": [
+    "apps/frontend",
+    "packages/*"
+  ],
   "scripts": {
     "dev": "nimi-app dev --shell electron",
     "dev:shell": "nimi-app dev",
-    "dev:renderer": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4462 --strictPort",
-    "dev:web-renderer": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4462 --strictPort",
-    "dev:web": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4462 --strictPort",
-    "build": "vite build",
-    "build:web": "vite build --mode web --outDir dist-web",
-    "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:app": "vitest run",
+    "dev:electron": "nimi-app dev --shell electron",
+    "dev:renderer": "node scripts/dev-renderer.mjs",
+    "build:frontend": "node scripts/build-frontend.mjs",
+    "build:overlay": "node scripts/build-overlay.mjs",
+    "build": "node scripts/build-frontend.mjs && node scripts/build-overlay.mjs",
+    "build:backend": "node scripts/build-rust-backend.mjs",
+    "build:electron": "tsc -p tsconfig.electron.json && node scripts/bundle-electron-preload.mjs && node scripts/build-rust-backend.mjs",
+    "build:electron:production": "node scripts/clean-electron-production.mjs && corepack pnpm run build && corepack pnpm run build:electron && node scripts/package-electron-production.mjs",
+    "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.nimi.json --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "test:app": "vitest run --config vitest.config.ts",
     "sync": "nimi-app sync",
     "check": "nimi-app check",
-    "pack": "nimi-app pack"
+    "pack": "nimi-app pack",
+    "postinstall": "install-electron --no"
   },
   "dependencies": {
     "@nimiplatform/app-shell": "^0.26.0",
-    "@nimiplatform/sdk": "^0.26.0",
-    "lucide-react": "^1.89.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "@nimiplatform/kit": "^0.26.0",
+    "@nimiplatform/sdk": "^0.26.0"
   },
   "devDependencies": {
+    "@electron/packager": "^20.3.0",
     "@nimiplatform/app-tools": "^0.17.0",
-    "@nimiplatform/nimi-coding": "^0.7.1",
-    "@tailwindcss/vite": "^4.3.5",
-    "@testing-library/dom": "^10.4.2",
-    "@testing-library/jest-dom": "^6.6.3",
-    "@testing-library/react": "^16.3.3",
+    "@nimiplatform/nimi-coding": "0.7.1",
     "@types/node": "^24.19.5",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "jsdom": "^31.1.0",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^6.0.3",
-    "vite": "^8.4.2",
-    "vitest": "^5.1.2"
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "electron": "45.7.0",
+    "esbuild": "^0.28.2",
+    "pngjs": "^7.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
   }
 }

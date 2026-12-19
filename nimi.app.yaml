@@ -4,51 +4,55 @@ profile: standalone
 app_id: io.github.nimiplatform.wealthfolio
 public_slug: wealthfolio
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: Wealthfolio
-    summary: Local-first private investment and portfolio tracker with net worth analytics, multi-account cost-basis & drift tracking, activity CSV/JSON import-export, goals & rebalancing calculator, on-demand AI Portfolio Analyst, and cross-app portfolio & ezBookkeeping integration.
+    summary: Local-first private investment and portfolio tracker powered by upstream Wealthfolio Rust + SQLite and React, with multi-account valuation, activity ledger, on-demand Nimi AI Portfolio Analyst, and cross-app portfolio & ezBookkeeping integration.
   zh:
     display_name: Wealthfolio 私人投资组合追踪器
-    summary: 本地优先的私人投资与资产组合管理工具，提供净值走势图、多账户持仓与偏离度分析、交易流水 CSV/JSON 导入导出、财务目标与再平衡计算器、按需 Nimi AI 投资组合分析师以及跨应用资产查询与 ezBookkeeping 记账联动。
+    summary: 本地优先的私人投资与资产组合管理工具，内置原版 Wealthfolio Rust + SQLite 引擎与 React 前端，支持多账户持仓与净值估值、交易流水、按需 Nimi AI 投资组合分析师以及跨应用资产查询与 ezBookkeeping 记账联动。
 app_access:
   - runtime.consume
   - integration.provide
   - integration.consume
 ai_slots:
-  - slot_id: portfolio_analyst
+  - slot_id: analyst
     capability_contract: text.generate
     label: AI Portfolio Analyst
-    description: Analyzes holdings concentration, drift, and YTD dividends for grounded rebalance insights, and parses brokerage trade or dividend notes into activity records.
+    description: Reads live accounts, holdings, valuations, allocations, and dividends from your local Wealthfolio SQLite database for grounded portfolio risk, diversification, and rebalancing analysis.
     required: true
-remote_access:
-  mode: direct
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (wealthfolio-data/wealthfolio.db and wealthfolio-data/profiles/<profile-id>/app.db)
+      purpose: Local SQLite Wealthfolio database storing accounts, assets, holdings snapshots, activities, market quotes, exchange rates, goals, allocation targets, and settings (unencrypted plain SQLite in this local build)
+      expected_size_band: A few hundred KB to tens of MB depending on portfolio and quote history
+    - path_pattern: Electron userData within the Nimi host profile (wealthfolio-data/secret.key, wealthfolio-data/secrets.json, wealthfolio-data/profiles.json)
+      purpose: Local server master key, encrypted provider credential vault, and profile registry metadata for the embedded loopback wealthfolio-server process
+      expected_size_band: Under 1 MB
+    - path_pattern: Electron userData within the Nimi host profile (wealthfolio-data/backups/, wealthfolio-data/addons/)
+      purpose: Local SQLite database backup snapshots and optional installed Wealthfolio addons
+      expected_size_band: A few MB to tens of MB depending on retained backups
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4462
-  web:
-    command: pnpm run dev:web-renderer
-    local_port: 4462
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/wealthfolio-nimi-shell-win32-x64
+      runtime_entry: payload/wealthfolio-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/wealthfolio-nimi-shell-darwin-arm64
+      runtime_entry: payload/wealthfolio-nimi-shell.app/Contents/MacOS/wealthfolio-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -65,7 +69,7 @@ safety_profile:
         export_visible_marking: not-applicable
         machine_readable_marking: absent
   data_practices:
-    publisher_direct_external_network: false
+    publisher_direct_external_network: true
     telemetry: []
     third_party_account: none
     user_content_sharing: none

@@ -1,34 +1,35 @@
-# Wealthfolio (Nimi App Adaptation)
+# Wealthfolio for Nimi
 
-Local-first private investment & portfolio tracker adapted from [afadil/wealthfolio](https://github.com/afadil/wealthfolio) for the Nimi App ecosystem (`managed-web` + `web`).
+Native Nimi Desktop adaptation of real upstream [Wealthfolio](https://github.com/afadil/wealthfolio) (`v3.14.0`, AGPL-3.0), running the authentic Rust Axum + SQLite/Diesel `wealthfolio-server` backend and React/Vite `apps/frontend` web application inside a Nimi Electron `native` shell.
 
-## Highlights
+## Architecture
 
-- **Portfolio Overview Dashboard**: Net Worth, Total Invested, Unrealized Gain/Loss, Day Change, Dividends YTD, interactive SVG Portfolio Performance area chart (`1M` / `3M` / `1Y` / `ALL`), and Asset Allocation donut chart (`Equities`, `ETFs`, `Bonds`, `Crypto`, `Cash`, `Real Estate`).
-- **Accounts & Holdings**: Multi-account portfolio tracking (Taxable Brokerage, Roth IRA, Crypto Vault, High-Yield Cash) with weighted-average cost basis, inline price editing, unrealized P&L, portfolio weights, and target-vs-actual drift %.
-- **Activity Ledger & Portability**: `BUY`, `SELL`, `DIVIDEND`, `DEPOSIT`, `WITHDRAWAL`, and `FEE` entries with CSV import/export and JSON workspace backup/restore stored locally in `localStorage`.
-- **Goals & Rebalancing Calculator**: Financial goals progress tracking and exact target-allocation rebalance deltas (full rebalance or fresh-cash buy-only deployment).
-- **On-Demand AI Portfolio Analyst (`portfolio_analyst`)**: Streams grounded portfolio risk & rebalance reviews and parses natural-language brokerage trade/dividend notes into 1-click activity entries via `@nimiplatform/app-shell`.
-- **Cross-App Local Integrations**:
-  - Provides `io.github.nimiplatform.wealthfolio.portfolio.v1` (`portfolio.get_summary`, `portfolio.list_holdings`).
-  - Consumes `io.github.nimiplatform.ezbookkeeping.ledger.v1` (`ledger.record_transaction`) on demand for Dividend, Deposit, Withdrawal, and Fee entries.
+- **Real Upstream Rust Backend (`apps/server` + `crates/*`)**: Compiled via `scripts/build-rust-backend.mjs` into `dist-electron/bin/wealthfolio-server(.exe)` and spawned by `src-electron/backend.ts` on `127.0.0.1:<ephemeral>` with isolated `WF_DB_PATH=<userData>/wealthfolio-data/wealthfolio.db`, persistent `WF_SECRET_KEY_FILE`, and single-user loopback mode (no login loop).
+- **Real Upstream React Frontend (`apps/frontend` + `packages/*`)**: Built with `BUILD_TARGET=web` via `scripts/build-frontend.mjs` into `dist-electron/frontend/` and served by `wealthfolio-server` (`WF_STATIC_DIR`) through Electron's `protocol.handle()` with `session.defaultSession.cookies` persistence (`wf_browser`).
+- **Non-Intrusive Nimi Overlay (`src-nimi/`)**: Mounts an empty `<nimi-shell app-id="io.github.nimiplatform.wealthfolio"></nimi-shell>` sibling and an on-demand floating **Portfolio Analyst** drawer (`Alt+P`) offering:
+  - **AI Portfolio Analyst** (`analyst` / `text.generate`, required): Grounded concentration, diversification, and rebalancing analysis read live from `wealthfolio-server` SQLite data.
+  - **Cross-App Ledger Sync** (`integration.consume`): Sends reviewed live Dividend, Interest, Deposit, Withdrawal, Fee, or Tax activities to `io.github.nimiplatform.ezbookkeeping.ledger.v1` (`ledger.record_transaction`) with strict fail-closed `preferredTargetRef` binding.
+- **Cross-App Portfolio Provider (`src-electron/portfolio-companion.ts`, `integration.provide`)**: Registers `io.github.nimiplatform.wealthfolio.portfolio.v1` exposing live Rust+SQLite-backed `portfolio.get_summary` and `portfolio.list_holdings`.
 
-## Development
+## Plain SQLite Build Note (SQLCipher Disabled by Default)
+
+Upstream `Cargo.toml` enables `libsqlite3-sys` feature `bundled-sqlcipher-vendored-openssl`, which requires Strawberry Perl and NASM to build OpenSSL from source on Windows MSVC. To compile real upstream `wealthfolio-server` reliably on Windows MSVC without external Perl/NASM toolchains:
+
+- Root `Cargo.toml` uses `libsqlite3-sys = { version = "0.38", features = ["bundled"] }` (plain bundled SQLite), while preserving an optional `sqlcipher` feature in `crates/storage-sqlite/Cargo.toml`.
+- Without the `sqlcipher` feature, `wealthfolio-data/wealthfolio.db` is stored as **plain unencrypted SQLite**, plaintext backups use SQLite `VACUUM INTO`, and all SQLCipher-only paths (keyed opens, `cipher_integrity_check`, `WF_DB_REQUIRE_ENCRYPTION=true`, and password-protected `.wfbackup` archives) **fail closed** with an explicit error.
+- `jsonwebtoken` with `aws_lc_rs` compiles natively on Windows MSVC without modification.
+
+## Development & Verification Commands
 
 ```bash
-pnpm install
-pnpm run sync
-pnpm run dev:renderer   # Vite dev server on http://127.0.0.1:4462
-pnpm run typecheck
-pnpm run test:app
-pnpm run build
-pnpm run build:web
-pnpm run check
-pnpm run pack
+corepack pnpm install
+corepack pnpm run typecheck
+corepack pnpm run build
+corepack pnpm run build:electron
+corepack pnpm run test:app
+corepack pnpm exec nimi-app check
 ```
 
-## License & Attribution
+## License & Trademarks
 
-Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](./LICENSE).
-
-Based on [Wealthfolio](https://github.com/afadil/wealthfolio) by Ayoub Fadil (`afadil`) and Wealthfolio contributors. Wealthfolio is a trademark of Teymz Inc.; see [TRADEMARKS.md](./TRADEMARKS.md).
+Upstream Wealthfolio is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE). Wealthfolio is a trademark of Teymz Inc. — see [TRADEMARKS.md](TRADEMARKS.md).

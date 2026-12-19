@@ -1,33 +1,33 @@
 # Wealthfolio
 
-Track investments, net worth, multi-account holdings, dividends, financial goals, and target allocation rebalancing—completely local-first with zero account wall.
+Track investments, net worth, multi-account holdings, dividends, financial goals, and allocation rebalancing locally on your computer with the real Wealthfolio Rust + SQLite engine and React interface—with zero account wall.
 
 ## What you can do today
 
-- **Inspect your Portfolio Overview**: Open directly into a rich starter portfolio displaying Net Worth, Total Invested, Unrealized Gain/Loss (dollar amount and percentage), Day Change, Dividends YTD, an interactive Portfolio Performance SVG area chart (`1M` / `3M` / `1Y` / `ALL`), and an Asset Allocation donut chart across Equities, ETFs, Bonds, Crypto, Cash, and Real Estate.
-- **Manage Accounts & Holdings**: Track multiple accounts (Taxable Brokerage, Roth IRA / Retirement, Crypto Vault, High-Yield Cash) with live weighted-average cost-basis calculations, editable market quotes, unrealized P&L, portfolio weight %, and target-versus-actual drift %.
-- **Log Activity & Import/Export CSV**: Record Buy, Sell, Dividend, Deposit, Withdrawal, and Fee transactions in the Activity Ledger, import or export standard CSV files, and back up or restore your full workspace as JSON.
-- **Plan Goals & Rebalancing**: Track financial goals (Financial Independence Target, Emergency Fund, House Down Payment) and tune target asset-class weights with an exact buy/sell rebalancing calculator supporting fresh-cash deployment.
-- **Use Nimi AI on demand**:
-  - **AI Portfolio Analyst**: Open the on-demand analyst drawer to run a grounded **Portfolio Risk & Rebalance Review** across your actual holdings, drift, and dividend income, or paste a brokerage confirmation note into the **Natural-Language Trade / Dividend Logger** to extract a validated transaction and record it in one click.
-- **Connect across local Nimi Apps**:
-  - **Provide portfolio summaries (`io.github.nimiplatform.wealthfolio.portfolio.v1`)**: When permitted in Nimi Home Integrations, other local Nimi apps can read your summarized net worth, allocation drift, and holdings.
-  - **Sync cashflows to ezBookkeeping**: Send reviewed Dividend, Deposit, Withdrawal, or Fee entries directly to a running ezBookkeeping ledger on demand.
+- **Manage Multi-Account Portfolios**: Create investment, retirement, cash, and alternative-asset accounts, log Buy, Sell, Dividend, Interest, Deposit, Withdrawal, Fee, and Tax activities, import broker CSV/OFX/XLSX statements, and inspect live holdings, cost basis, performance, and net worth charts powered by the embedded Rust portfolio engine.
+- **Analyze Risk & Rebalancing with Nimi AI (on demand)**: Open the floating **Portfolio Analyst** drawer (`Alt+P`) to analyze your live local SQLite holdings, concentration risk, asset-class allocation, cash drag, and YTD dividends using your configured Nimi Runtime model.
+- **Connect Across Local Nimi Apps**:
+  - **Provide live portfolio data (`io.github.nimiplatform.wealthfolio.portfolio.v1`)**: When granted under Nimi Home → Integrations, other local Nimi apps can read your summarized net worth, accounts, allocation, and active holdings directly from your running Wealthfolio database.
+  - **Sync cashflows to ezBookkeeping**: Send reviewed Dividend, Interest, Deposit, Withdrawal, Fee, or Tax entries from Wealthfolio directly into a running ezBookkeeping ledger (`io.github.nimiplatform.ezbookkeeping.ledger.v1`), bound strictly to your selected ledger instance.
 
 ## Setup and sign-in
 
-- No sign-in or Nimi PC connection is required to view dashboards, manage accounts and holdings, log transactions, import/export CSV or JSON backups, or run the rebalancing calculator.
-- Connecting to Nimi PC is requested only on demand when you run the **AI Portfolio Analyst** (`portfolio_analyst` text slot) or click **Sync to ezBookkeeping**. AI models are configured in Nimi Center, and cross-app integration permissions are managed under Nimi Home Integrations.
+- No sign-in, external account, or Nimi PC connection is required to open Wealthfolio, manage accounts and holdings, log activities, import CSV statements, or inspect valuations and net worth.
+- Connecting to Nimi PC is requested only on demand when you run **AI Portfolio Analyst** (`analyst` text generation slot) or click **Find Ledgers** / **Record in ezBookkeeping**. Configure AI models in Nimi Center and manage cross-app permissions in Nimi Home → Integrations.
 
 ## Data and storage
 
-- Accounts, activities, market quotes, target allocation weights, financial goals, and display preferences are stored locally in your browser's `localStorage` so your portfolio stays private and works offline.
-- No third-party cloud database, telemetry, brokerage credential linking, or external market-data API keys are required.
-- When you invoke the AI Portfolio Analyst, only the portfolio snapshot or brokerage note you submit is sent through your selected Nimi Runtime model.
+- Your portfolio data is stored locally inside your OS user / Nimi host installation profile under `wealthfolio-data/`:
+  - `wealthfolio-data/wealthfolio.db` (configured `WF_DB_PATH`) and `wealthfolio-data/profiles/<profile-id>/app.db`: Local SQLite database storing accounts, assets, holdings snapshots, activities, market quotes, exchange rates, goals, allocation targets, and settings.
+  - `wealthfolio-data/secret.key`, `wealthfolio-data/secrets.json`, `wealthfolio-data/profiles.json`: Local master key, encrypted provider credential vault, and profile registry metadata for the embedded loopback `wealthfolio-server` process.
+  - `wealthfolio-data/backups/` and `wealthfolio-data/addons/`: Local SQLite snapshots and optional installed addons.
+- **Database encryption notice**: This native local build compiles `wealthfolio-server` with **plain unencrypted bundled SQLite** (without SQLCipher/vendored OpenSSL). Your `wealthfolio.db` file is stored unencrypted on local disk protected by your OS user account permissions, and password-protected `.wfbackup` SQLCipher archives and database-at-rest SQLCipher conversion commands fail closed rather than creating unencrypted files under an encryption label. Optional third-party provider secrets saved in `secrets.json` are still encrypted at rest using the local `secret.key`.
+- **Network behavior**: The embedded `wealthfolio-server` listens exclusively on `127.0.0.1` on an ephemeral loopback port. When you trigger market data or quote syncing for market-priced symbols, `wealthfolio-server` contacts configured market-data providers (such as Yahoo Finance) directly over HTTPS. You can also use manual pricing modes to stay offline.
+- When you invoke **AI Portfolio Analyst**, only the summarized portfolio snapshot and your prompt are sent to the model you selected in Nimi Runtime.
 
 ## Limits and help
 
-- Market prices are editable locally for offline reliability; live external brokerage syncing and live market quote polling are not bundled.
-- AI Portfolio Analyst commentary is informational only and does not constitute licensed financial, tax, or investment advice.
-- Syncing transactions to ezBookkeeping requires ezBookkeeping to be open in Nimi with integration permission granted.
+- AI Portfolio Analyst output is informational only and does not constitute licensed financial, tax, or investment advice.
+- SQLCipher database-at-rest encryption and password-protected `.wfbackup` portable archives are not enabled in this plain-SQLite local build; use standard plaintext `.db` backups or OS-level disk encryption (BitLocker / FileVault) for at-rest protection.
+- Syncing cashflows to ezBookkeeping requires ezBookkeeping to be open in Nimi with integration permission granted.
 - Adapted from the AGPL-3.0-licensed [Wealthfolio](https://github.com/afadil/wealthfolio) project by Ayoub Fadil (`afadil`) and contributors. Wealthfolio is a trademark of Teymz Inc. Report Nimi adaptation issues at [nimiplatform/wealthfolio](https://github.com/nimiplatform/wealthfolio/issues).
