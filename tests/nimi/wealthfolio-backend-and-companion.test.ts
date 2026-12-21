@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { WealthfolioBackend } from '../../src-electron/backend.js';
+import {
+  buildWealthfolioCorsOrigins,
+  buildWealthfolioServerEnv,
+  handlePortfolioSnapshotEndpoint,
+  NIMI_HOST_KEY_HEADER,
+  WealthfolioApiError,
+  WealthfolioBackend,
+  type WealthfolioSessionContext,
+} from '../../src-electron/backend.js';
 import {
   PortfolioCompanion,
   WEALTHFOLIO_GET_SUMMARY_OP,
@@ -27,13 +35,68 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function extractSetCookiePair(headers: Headers, cookieName: string): string | undefined {
+  const values = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+  for (const raw of values) {
+    const first = raw.split(';')[0]?.trim();
+    if (!first) continue;
+    if (first.startsWith(`${cookieName}=`)) {
+      return first;
+    }
+  }
+  return undefined;
+}
+
+async function openRendererProfileSession(
+  backend: WealthfolioBackend,
+  existingCookie?: string,
+): Promise<{
+  readonly cookieHeader: string;
+  readonly profileId: string;
+  readonly scopeId: string;
+}> {
+  const req = new Request('https://wealthfolio.invalid/api/v1/profiles/get_profile_state', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Origin: 'https://wealthfolio.invalid',
+    },
+    body: '{}',
+  });
+  const resp = await backend.proxyRequest(
+    '/api/v1/profiles/get_profile_state',
+    '',
+    req,
+    'https://wealthfolio.invalid',
+    existingCookie,
+  );
+  expect(resp.status).toBe(200);
+  const cookieHeader = existingCookie || extractSetCookiePair(resp.headers, 'wf_browser');
+  expect(cookieHeader).toBeTruthy();
+  const payload = (await resp.json()) as {
+    profiles?: Array<{ id: string }>;
+    session?: { profileId?: string; scopeId?: string } | null;
+  };
+  const profileId = payload.session?.profileId || payload.profiles?.[0]?.id || '';
+  const scopeId = payload.session?.scopeId || '';
+  expect(profileId).toBeTruthy();
+  expect(scopeId).toBeTruthy();
+  return {
+    cookieHeader: cookieHeader!,
+    profileId,
+    scopeId,
+  };
+}
+
 async function waitForHoldingsToReflect(
   backend: WealthfolioBackend,
+  session: WealthfolioSessionContext,
   expectedSymbol: string,
   timeoutMs = 15_000,
 ): Promise<Awaited<ReturnType<WealthfolioBackend['fetchLivePortfolioSnapshot']>>> {
   const deadline = Date.now() + timeoutMs;
-  let lastSnapshot = await backend.fetchLivePortfolioSnapshot();
+  let lastSnapshot = await backend.fetchLivePortfolioSnapshot(undefined, session);
   while (Date.now() < deadline) {
     if (
       lastSnapshot.holdings.some(
@@ -43,18 +106,19 @@ async function waitForHoldingsToReflect(
       return lastSnapshot;
     }
     await new Promise((resolve) => setTimeout(resolve, 350));
-    lastSnapshot = await backend.fetchLivePortfolioSnapshot();
+    lastSnapshot = await backend.fetchLivePortfolioSnapshot(undefined, session);
   }
   return lastSnapshot;
 }
 
-describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion', () => {
+describe('Real Upstream Wealthfolio Rust + SQLite Engine, Host Security & Portfolio Companion', () => {
   let tempUserDataDir: string;
   let backend: WealthfolioBackend | undefined;
   let readyPort: number;
   let dbPath: string;
   let initialPid: number;
   let createdAccountId: string;
+  let rendererSession: { cookieHeader: string; profileId: string; scopeId: string };
 
   beforeAll(async () => {
     tempUserDataDir = await mkdtemp(path.join(os.tmpdir(), 'wealthfolio-nimi-test-'));
@@ -85,33 +149,69 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     }
   });
 
-  it('starts real wealthfolio-server.exe, passes health/ready endpoints, and serves real React frontend with Nimi overlay', async () => {
+  it('rejects unauthenticated direct loopback requests with 403 and no ACAO while authenticated Electron proxy works', async () => {
     expect(initialPid).toBeGreaterThan(0);
     expect(isPidAlive(initialPid)).toBe(true);
     expect(existsSync(dbPath)).toBe(true);
 
-    const healthz = await fetch(`http://127.0.0.1:${readyPort}/api/v1/healthz`);
+    // 1. Direct loopback requests WITHOUT x-nimi-host-key MUST return 403 Forbidden
+    const unauthAccounts = await fetch(`http://127.0.0.1:${readyPort}/api/v1/accounts`);
+    expect(unauthAccounts.status).toBe(403);
+    expect(unauthAccounts.headers.get('access-control-allow-origin')).toBeNull();
+
+    const unauthHoldings = await fetch(`http://127.0.0.1:${readyPort}/api/v1/holdings/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: { type: 'all' }, includeClosed: false }),
+    });
+    expect(unauthHoldings.status).toBe(403);
+    expect(unauthHoldings.headers.get('access-control-allow-origin')).toBeNull();
+
+    const unauthCreateProfile = await fetch(`http://127.0.0.1:${readyPort}/api/v1/profiles/create_profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Rogue Profile', avatarId: 'default' }),
+    });
+    expect(unauthCreateProfile.status).toBe(403);
+    expect(unauthCreateProfile.headers.get('access-control-allow-origin')).toBeNull();
+
+    const wrongKeyAccounts = await fetch(`http://127.0.0.1:${readyPort}/api/v1/accounts`, {
+      headers: { [NIMI_HOST_KEY_HEADER]: '0000000000000000000000000000000000000000000000000000000000000000' },
+    });
+    expect(wrongKeyAccounts.status).toBe(403);
+
+    const unauthRoot = await fetch(`http://127.0.0.1:${readyPort}/`);
+    expect(unauthRoot.status).toBe(403);
+    expect(unauthRoot.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 2. Authenticated Electron main requests pass healthz/readyz
+    const healthz = await backend!.apiRequest('/api/v1/healthz');
     expect(healthz.status).toBe(200);
     expect(await healthz.text()).toBe('ok');
 
-    const readyz = await fetch(`http://127.0.0.1:${readyPort}/api/v1/readyz`);
+    const readyz = await backend!.apiRequest('/api/v1/readyz');
     expect(readyz.status).toBe(200);
     expect(await readyz.text()).toBe('ok');
 
-    // Verify proxied main frontend HTML returns 200 OK with real Wealthfolio shell + Nimi overlay injection
+    // 3. Proxied main frontend HTML strips any client-supplied host key, injects real host key,
+    // returns 200 OK with Nimi overlay, and NEVER emits wildcard ACAO: *
     const req = new Request('https://wealthfolio.invalid/', {
       method: 'GET',
-      headers: { Accept: 'text/html' },
+      headers: {
+        Accept: 'text/html',
+        [NIMI_HOST_KEY_HEADER]: 'client-spoofed-host-key-should-be-stripped',
+      },
     });
     const htmlResp = await backend!.proxyRequest('/', '', req, 'https://wealthfolio.invalid');
     expect(htmlResp.status).toBe(200);
+    expect(htmlResp.headers.get('access-control-allow-origin')).toBeNull();
     const html = await htmlResp.text();
     expect(html).toContain('<title>Wealthfolio</title>');
     expect(html).toContain('<div id="root"></div>');
     expect(html).toContain('/_nimi/nimi-overlay.css');
     expect(html).toContain('/_nimi/nimi-overlay.js');
 
-    // Verify addon-sandbox.html is NOT injected so network-free sandbox CSP remains intact
+    // 4. Verify addon-sandbox.html is NOT injected so network-free sandbox CSP remains intact
     const sandboxReq = new Request('https://wealthfolio.invalid/addon-sandbox.html', {
       method: 'GET',
       headers: { Accept: 'text/html' },
@@ -123,18 +223,104 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       'https://wealthfolio.invalid',
     );
     expect(sandboxResp.status).toBe(200);
+    expect(sandboxResp.headers.get('access-control-allow-origin')).toBeNull();
     const sandboxHtml = await sandboxResp.text();
     expect(sandboxHtml).not.toContain('/_nimi/nimi-overlay.js');
+
+    // 5. Establish the real renderer browser profile session (wf_browser cookie + scopeId)
+    rendererSession = await openRendererProfileSession(backend!);
 
     // Verify database encryption status truthfully reports plain SQLite (enabled=false, supported=false)
     const encStatus = await backend!.apiJson<{ enabled: boolean; supported: boolean }>(
       '/api/v1/utilities/database/encryption',
+      { session: rendererSession },
     );
     expect(encStatus.enabled).toBe(false);
     expect(encStatus.supported).toBe(false);
   });
 
-  it('creates real account, manual asset, activities & holding via Rust API, persists across full server restart with verified PID teardown, and serves PortfolioCompanion', async () => {
+  it('excludes dev origin http://127.0.0.1:4462 in packaged: true mode and rejects requests from it with 403 and no ACAO', async () => {
+    const packagedOrigins = buildWealthfolioCorsOrigins({
+      packaged: true,
+      port: 49999,
+      rendererOrigin: 'https://wealthfolio.invalid',
+    });
+    expect(packagedOrigins).toEqual([
+      'https://wealthfolio.invalid',
+      'http://127.0.0.1:49999',
+    ]);
+    expect(packagedOrigins).not.toContain('http://127.0.0.1:4462');
+
+    const devOrigins = buildWealthfolioCorsOrigins({
+      packaged: false,
+      port: 49999,
+      rendererOrigin: 'https://wealthfolio.invalid',
+    });
+    expect(devOrigins).toContain('http://127.0.0.1:4462');
+
+    const env = buildWealthfolioServerEnv({
+      port: 49999,
+      dbPath: '/tmp/wealthfolio.db',
+      frontendDir: '/tmp/frontend',
+      secretKeyPath: '/tmp/secret.key',
+      addonsDir: '/tmp/addons',
+      logsDir: '/tmp/logs',
+      corsOrigins: packagedOrigins,
+      nimiHostKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    });
+    expect(env.WF_CORS_ALLOW_ORIGINS).toBe('https://wealthfolio.invalid,http://127.0.0.1:49999');
+    expect(env.WF_CORS_ALLOW_ORIGINS).not.toContain('http://127.0.0.1:4462');
+    expect(env.WF_NIMI_HOST_KEY).toHaveLength(64);
+
+    // Boot a live wealthfolio-server instance in packaged: true mode to verify end-to-end HTTP enforcement
+    const packagedDir = await mkdtemp(path.join(os.tmpdir(), 'wealthfolio-nimi-packaged-'));
+    const exeName = process.platform === 'win32' ? 'wealthfolio-server.exe' : 'wealthfolio-server';
+    const packagedBackend = new WealthfolioBackend({
+      appRoot,
+      userDataDir: packagedDir,
+      packaged: true,
+      binaryPath: path.join(appRoot, 'dist-electron', 'bin', exeName),
+      frontendDir: path.join(appRoot, 'dist-electron', 'frontend'),
+      rendererOrigin: 'https://wealthfolio.invalid',
+      injectNimiOverlay: true,
+    });
+    try {
+      const state = await packagedBackend.waitForReady();
+      expect(packagedBackend.getCorsOrigins()).toEqual([
+        'https://wealthfolio.invalid',
+        `http://127.0.0.1:${state.port}`,
+      ]);
+      expect(packagedBackend.getCorsOrigins()).not.toContain('http://127.0.0.1:4462');
+
+      // Direct unauthenticated request with Origin: http://127.0.0.1:4462 returns 403 and no ACAO
+      const directDevOrigin = await fetch(`http://127.0.0.1:${state.port}/api/v1/accounts`, {
+        headers: { Origin: 'http://127.0.0.1:4462' },
+      });
+      expect(directDevOrigin.status).toBe(403);
+      expect(directDevOrigin.headers.get('access-control-allow-origin')).toBeNull();
+
+      // Even with the real host key injected, Origin: http://127.0.0.1:4462 fails 403 with no ACAO
+      const authedDevOrigin = await packagedBackend.apiRequest('/api/v1/accounts', '', {
+        headers: { Origin: 'http://127.0.0.1:4462' },
+      });
+      expect(authedDevOrigin.status).toBe(403);
+      expect(authedDevOrigin.headers.get('access-control-allow-origin')).toBeNull();
+
+      // Allowed production origin succeeds through authenticated proxy
+      const allowedSession = await openRendererProfileSession(packagedBackend);
+      const allowedResp = await packagedBackend.apiRequest('/api/v1/accounts', '', {
+        session: allowedSession,
+        headers: { Origin: 'https://wealthfolio.invalid' },
+      });
+      expect(allowedResp.status).toBe(200);
+      expect(allowedResp.headers.get('access-control-allow-origin')).toBe('https://wealthfolio.invalid');
+    } finally {
+      await packagedBackend.stopAndWait();
+      await rm(packagedDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('creates real portfolio data, enforces 423 fail-closed on profile lock for snapshot & PortfolioCompanion until unlocked, and persists across restart', async () => {
     const todayIso = new Date().toISOString().slice(0, 10);
 
     // 0. Configure base currency USD on the fresh database (same step as onboarding)
@@ -142,6 +328,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       '/api/v1/settings',
       {
         method: 'PUT',
+        session: rendererSession,
         body: {
           baseCurrency: 'USD',
           onboardingCompleted: true,
@@ -158,6 +345,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       currency: string;
     }>('/api/v1/accounts', {
       method: 'POST',
+      session: rendererSession,
       body: {
         name: 'Vanguard Taxable Brokerage',
         accountType: 'SECURITIES',
@@ -181,6 +369,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       name: string | null;
     }>('/api/v1/assets', {
       method: 'POST',
+      session: rendererSession,
       body: {
         kind: 'INVESTMENT',
         name: 'Vanguard Total Stock Market ETF',
@@ -200,6 +389,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       '/api/v1/activities',
       {
         method: 'POST',
+        session: rendererSession,
         body: {
           accountId: createdAccountId,
           activityType: 'DEPOSIT',
@@ -216,6 +406,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       '/api/v1/activities',
       {
         method: 'POST',
+        session: rendererSession,
         body: {
           accountId: createdAccountId,
           asset: { id: createdAsset.id },
@@ -235,6 +426,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       '/api/v1/activities',
       {
         method: 'POST',
+        session: rendererSession,
         body: {
           accountId: createdAccountId,
           asset: { id: createdAsset.id },
@@ -254,6 +446,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       '',
       {
         method: 'PUT',
+        session: rendererSession,
         body: {
           id: `${todayIso}_${createdAsset.id}`,
           assetId: createdAsset.id,
@@ -274,7 +467,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     expect(quoteResp.status).toBeLessThan(300);
 
     // 5. Wait for the Rust portfolio engine's domain-event worker to project live holdings
-    const liveBeforeRestart = await waitForHoldingsToReflect(backend!, 'VTI');
+    const liveBeforeRestart = await waitForHoldingsToReflect(backend!, rendererSession, 'VTI');
     expect(liveBeforeRestart.accountCount).toBe(1);
     expect(liveBeforeRestart.activityCount).toBeGreaterThanOrEqual(3);
     const vtiBefore = liveBeforeRestart.holdings.find((h) => !h.isCash && h.symbol === 'VTI');
@@ -286,13 +479,221 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     const persistedMarketValue = vtiBefore?.marketValue ?? 0;
     const persistedNetWorth = liveBeforeRestart.netWorth;
 
-    // 6. Stop wealthfolio-server.exe cleanly and verify its PID actually exited!
+    // 6. Verify /_nimi/api/portfolio/snapshot and PortfolioCompanion work while unlocked,
+    // fail closed (423) immediately when the renderer locks the profile, and recover on unlock!
+    const snapshotWhileUnlocked = await handlePortfolioSnapshotEndpoint(
+      new Request('https://wealthfolio.invalid/_nimi/api/portfolio/snapshot', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      }),
+      {
+        backend,
+        rendererOrigin: 'https://wealthfolio.invalid',
+        cookieHeader: rendererSession.cookieHeader,
+      },
+    );
+    expect(snapshotWhileUnlocked.status).toBe(200);
+    const unlockedJson = (await snapshotWhileUnlocked.json()) as {
+      holdingCount: number;
+      netWorth: number;
+    };
+    expect(unlockedJson.holdingCount).toBe(1);
+    expect(unlockedJson.netWorth).toBeCloseTo(persistedNetWorth, 0);
+
+    const mockIntegration: PortfolioIntegrationClient = {
+      registerProvider: vi.fn(),
+      pollProvider: vi.fn(),
+      completeProvider: vi.fn(),
+      unregisterProvider: vi.fn(),
+    };
+    const lockTestCompanion = new PortfolioCompanion(
+      mockIntegration,
+      backend!,
+      async () => ({ cookieHeader: rendererSession.cookieHeader }),
+    );
+    const signal = new AbortController().signal;
+
+    // Lock the profile using the renderer's wf_browser cookie (exact UI lock flow)
+    const lockResp = await backend!.proxyRequest(
+      '/api/v1/profiles/lock_profile',
+      '',
+      new Request('https://wealthfolio.invalid/api/v1/profiles/lock_profile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://wealthfolio.invalid',
+        },
+        body: '{}',
+      }),
+      'https://wealthfolio.invalid',
+      rendererSession.cookieHeader,
+    );
+    expect(lockResp.status).toBe(200);
+
+    // /_nimi/api/portfolio/snapshot MUST fail closed with 423 (both with and without old scope header)
+    const lockedSnapshotNoScope = await handlePortfolioSnapshotEndpoint(
+      new Request('https://wealthfolio.invalid/_nimi/api/portfolio/snapshot', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      }),
+      {
+        backend,
+        rendererOrigin: 'https://wealthfolio.invalid',
+        cookieHeader: rendererSession.cookieHeader,
+      },
+    );
+    expect(lockedSnapshotNoScope.status).toBe(423);
+    const lockedBody = (await lockedSnapshotNoScope.json()) as { code?: string };
+    expect(lockedBody.code).toBe('WEALTHFOLIO_PROFILE_LOCKED');
+
+    const lockedSnapshotStaleScope = await handlePortfolioSnapshotEndpoint(
+      new Request('https://wealthfolio.invalid/_nimi/api/portfolio/snapshot', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-wf-profile-scope': rendererSession.scopeId,
+        },
+      }),
+      {
+        backend,
+        rendererOrigin: 'https://wealthfolio.invalid',
+        cookieHeader: rendererSession.cookieHeader,
+      },
+    );
+    expect(lockedSnapshotStaleScope.status).toBe(423);
+
+    // Missing cookie MUST also fail closed with 423
+    const missingCookieSnapshot = await handlePortfolioSnapshotEndpoint(
+      new Request('https://wealthfolio.invalid/_nimi/api/portfolio/snapshot', {
+        method: 'GET',
+      }),
+      {
+        backend,
+        rendererOrigin: 'https://wealthfolio.invalid',
+        cookieHeader: undefined,
+      },
+    );
+    expect(missingCookieSnapshot.status).toBe(423);
+
+    // PortfolioCompanion MUST fail closed with 423 WealthfolioApiError while profile is locked
+    await expect(
+      lockTestCompanion.executeOperation(WEALTHFOLIO_GET_SUMMARY_OP, '{}', signal),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof WealthfolioApiError
+        && err.status === 423
+        && err.code === 'WEALTHFOLIO_PROFILE_LOCKED',
+    );
+    await expect(
+      lockTestCompanion.executeOperation(WEALTHFOLIO_LIST_HOLDINGS_OP, '{}', signal),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof WealthfolioApiError
+        && err.status === 423
+        && err.code === 'WEALTHFOLIO_PROFILE_LOCKED',
+    );
+
+    // Also verify PortfolioCompanion.serve() reports WEALTHFOLIO_PROFILE_LOCKED over provider completion
+    const lockedCompletions: Array<{ callId: string; resultJson: string; errorCode: string }> = [];
+    let resolveLockedDone!: () => void;
+    const lockedDone = new Promise<void>((resolve) => {
+      resolveLockedDone = resolve;
+    });
+    let lockedPollCount = 0;
+    const lockedServeIntegration: PortfolioIntegrationClient = {
+      registerProvider: vi.fn().mockResolvedValue({ targetRef: 'target:wf-locked' }),
+      unregisterProvider: vi.fn().mockResolvedValue({}),
+      completeProvider: vi.fn().mockImplementation(async (arg) => {
+        lockedCompletions.push(arg);
+        resolveLockedDone();
+        return {};
+      }),
+      pollProvider: vi.fn().mockImplementation(async () => {
+        lockedPollCount += 1;
+        if (lockedPollCount === 1) {
+          return {
+            calls: [
+              {
+                callId: 'call-while-locked',
+                targetRef: 'target:wf-locked',
+                consumerRef: 'consumer:finance-coach',
+                operation: WEALTHFOLIO_GET_SUMMARY_OP,
+                inputJson: '{}',
+              },
+            ],
+            canceledCallIds: [],
+          };
+        }
+        await lockedDone;
+        lockedServeCompanion.stop();
+        return { calls: [], canceledCallIds: [] };
+      }),
+    };
+    const lockedServeCompanion = new PortfolioCompanion(
+      lockedServeIntegration,
+      backend!,
+      async () => ({ cookieHeader: rendererSession.cookieHeader }),
+    );
+    await lockedServeCompanion.serve();
+    expect(lockedCompletions).toEqual([
+      {
+        callId: 'call-while-locked',
+        resultJson: '',
+        errorCode: 'WEALTHFOLIO_PROFILE_LOCKED',
+      },
+    ]);
+
+    // Unlock the profile using the renderer's wf_browser cookie -> access immediately resumes
+    const unlockResp = await backend!.proxyRequest(
+      '/api/v1/profiles/unlock_profile',
+      '',
+      new Request('https://wealthfolio.invalid/api/v1/profiles/unlock_profile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://wealthfolio.invalid',
+        },
+        body: JSON.stringify({ profileId: rendererSession.profileId }),
+      }),
+      'https://wealthfolio.invalid',
+      rendererSession.cookieHeader,
+    );
+    expect(unlockResp.status).toBe(200);
+    const unlockedSessionPayload = (await unlockResp.json()) as { scopeId: string };
+    expect(unlockedSessionPayload.scopeId).toBeTruthy();
+    rendererSession = {
+      ...rendererSession,
+      scopeId: unlockedSessionPayload.scopeId,
+    };
+
+    const snapshotAfterUnlock = await handlePortfolioSnapshotEndpoint(
+      new Request('https://wealthfolio.invalid/_nimi/api/portfolio/snapshot', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      }),
+      {
+        backend,
+        rendererOrigin: 'https://wealthfolio.invalid',
+        cookieHeader: rendererSession.cookieHeader,
+      },
+    );
+    expect(snapshotAfterUnlock.status).toBe(200);
+
+    const summaryAfterUnlock = (await lockTestCompanion.executeOperation(
+      WEALTHFOLIO_GET_SUMMARY_OP,
+      '{}',
+      signal,
+    )) as { holdingCount: number; netWorth: number };
+    expect(summaryAfterUnlock.holdingCount).toBe(1);
+    expect(summaryAfterUnlock.netWorth).toBeCloseTo(persistedNetWorth, 0);
+
+    // 7. Stop wealthfolio-server.exe cleanly and verify its PID actually exited!
     const oldPid = backend!.getPid() ?? 0;
     expect(oldPid).toBeGreaterThan(0);
     await backend!.stopAndWait();
     expect(isPidAlive(oldPid)).toBe(false);
 
-    // 7. Start a brand-new wealthfolio-server.exe against the EXACT same SQLite DB
+    // 8. Start a brand-new wealthfolio-server.exe against the EXACT same SQLite DB
     backend = new WealthfolioBackend({
       appRoot,
       userDataDir: tempUserDataDir,
@@ -306,11 +707,17 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     expect(newPid).not.toBe(oldPid);
     expect(restarted.dbPath).toBe(dbPath);
 
-    // 8. Verify account, activities, and VTI holding persisted on disk across full restart!
-    const accountsAfter = await backend.apiJson<Array<{ id: string; name: string }>>('/api/v1/accounts');
+    // Re-open the renderer session on the newly started server
+    rendererSession = await openRendererProfileSession(backend);
+
+    // 9. Verify account, activities, and VTI holding persisted on disk across full restart!
+    const accountsAfter = await backend.apiJson<Array<{ id: string; name: string }>>(
+      '/api/v1/accounts',
+      { session: rendererSession },
+    );
     expect(accountsAfter.some((a) => a.id === createdAccountId && a.name === 'Vanguard Taxable Brokerage')).toBe(true);
 
-    const liveAfterRestart = await waitForHoldingsToReflect(backend, 'VTI');
+    const liveAfterRestart = await waitForHoldingsToReflect(backend, rendererSession, 'VTI');
     expect(liveAfterRestart.accountCount).toBe(1);
     expect(liveAfterRestart.holdingCount).toBe(1);
     expect(liveAfterRestart.activityCount).toBeGreaterThanOrEqual(3);
@@ -320,15 +727,12 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     expect(vtiAfter?.marketValue).toBeCloseTo(persistedMarketValue, 0);
     expect(liveAfterRestart.netWorth).toBeCloseTo(persistedNetWorth, 0);
 
-    // 9. Exercise PortfolioCompanion (integration.provide) directly against the restarted live SQLite backend
-    const mockIntegration: PortfolioIntegrationClient = {
-      registerProvider: vi.fn(),
-      pollProvider: vi.fn(),
-      completeProvider: vi.fn(),
-      unregisterProvider: vi.fn(),
-    };
-    const companion = new PortfolioCompanion(mockIntegration, backend);
-    const signal = new AbortController().signal;
+    // 10. Exercise PortfolioCompanion (integration.provide) directly against the restarted live SQLite backend
+    const companion = new PortfolioCompanion(
+      mockIntegration,
+      backend,
+      async () => ({ cookieHeader: rendererSession.cookieHeader }),
+    );
 
     const summary = (await companion.executeOperation(WEALTHFOLIO_GET_SUMMARY_OP, '{}', signal)) as {
       baseCurrency: string;
@@ -369,7 +773,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
     )) as { totalCount: number; holdings: Array<{ isCash: boolean }> };
     expect(listedWithCash.holdings.some((h) => h.isCash)).toBe(true);
 
-    // 10. Strict fail-closed validation on PortfolioCompanion inputs & unknown ops
+    // 11. Strict fail-closed validation on PortfolioCompanion inputs & unknown ops
     await expect(
       companion.executeOperation(WEALTHFOLIO_GET_SUMMARY_OP, JSON.stringify({ extra: true }), signal),
     ).rejects.toThrow('WEALTHFOLIO_INVALID_INPUT');
@@ -435,7 +839,11 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine & Portfolio Companion',
       }),
     };
 
-    const companion = new PortfolioCompanion(integration, backend!);
+    const companion = new PortfolioCompanion(
+      integration,
+      backend!,
+      async () => ({ cookieHeader: rendererSession.cookieHeader }),
+    );
     await companion.serve();
 
     expect(registerProvider).toHaveBeenCalledTimes(1);

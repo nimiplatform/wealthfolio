@@ -305,15 +305,57 @@ function mountPortfolioAnalystDrawer(): void {
     }
   };
 
+  const clearCachedPortfolioState = (message?: string) => {
+    activeAbort?.abort();
+    activeAbort = null;
+    latestSnapshot = null;
+    syncableActivities = [];
+    activitySelect.replaceChildren();
+    const opt = createElement('option', undefined, 'Unlock your Wealthfolio profile to view activities');
+    opt.value = '';
+    activitySelect.append(opt);
+    activitySelect.disabled = true;
+    recordBtn.disabled = true;
+    outputBox.hidden = true;
+    outputBox.textContent = '';
+    if (message !== undefined) {
+      summaryBox.textContent = message;
+    }
+  };
+
   const loadSnapshot = async () => {
     summaryBox.textContent = 'Reading live portfolio from Wealthfolio SQLite...';
     try {
       latestSnapshot = await fetchLivePortfolioSnapshot();
       renderSummary(latestSnapshot);
     } catch (error) {
-      summaryBox.textContent = error instanceof Error ? error.message : 'Unable to read live Wealthfolio portfolio.';
+      clearCachedPortfolioState(
+        error instanceof Error ? error.message : 'Unable to read live Wealthfolio portfolio.',
+      );
     }
   };
+
+  window.addEventListener('wealthfolio:profile-locked', () => {
+    clearCachedPortfolioState('Wealthfolio profile is locked. Unlock your profile in Wealthfolio first.');
+  });
+
+  const shellEl = document.querySelector('nimi-shell');
+  const clearNimiSessionScopedState = () => {
+    activeAbort?.abort();
+    activeAbort = null;
+    boundLedgerTargetRef = undefined;
+    populateTargets([]);
+    ledgerStatus.textContent = '';
+    outputBox.hidden = true;
+    outputBox.textContent = '';
+  };
+  shellEl?.addEventListener('nimi:revoked', clearNimiSessionScopedState);
+  shellEl?.addEventListener('nimi:scope-change', (event: Event) => {
+    const detail = (event as CustomEvent<{ scope?: unknown; retained?: boolean }>).detail;
+    if (!detail?.scope && detail?.retained !== true) {
+      clearNimiSessionScopedState();
+    }
+  });
 
   const openModal = () => {
     syncThemeClass();

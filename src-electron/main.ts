@@ -3,7 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, session, shell, webContents } from 'electron';
 import { configureNimiElectronAppHostProfile } from '@nimiplatform/kit/shell/electron/host-profile';
-import { isWealthfolioApiPath, WealthfolioBackend } from './backend.js';
+import { handlePortfolioSnapshotEndpoint, isWealthfolioApiPath, WealthfolioBackend } from './backend.js';
 import { PortfolioCompanion } from './portfolio-companion.js';
 
 declare const __NIMI_ELECTRON_PRODUCTION__: boolean;
@@ -225,7 +225,14 @@ void app.whenReady().then(async () => {
       if (!backend) {
         return;
       }
-      const nextCompanion = new PortfolioCompanion(services.integration, backend);
+      const nextCompanion = new PortfolioCompanion(
+        services.integration,
+        backend,
+        async () => {
+          const cookieHeader = await buildProtocolCookieHeader(renderer.origin, null);
+          return { cookieHeader: cookieHeader || undefined };
+        },
+      );
       companion = nextCompanion;
       void nextCompanion.serve().catch((error: unknown) => {
         process.stderr.write(
@@ -250,28 +257,14 @@ void app.whenReady().then(async () => {
 
     // Internal same-origin live snapshot endpoint for the on-demand Nimi Portfolio Analyst drawer
     if (url.pathname === '/_nimi/api/portfolio/snapshot') {
-      const origin = request.headers.get('origin');
-      if ((origin && origin !== renderer.origin) || request.headers.get('sec-fetch-site') === 'cross-site') {
-        return new Response(null, { status: 403 });
-      }
-      if (!backend) {
-        return Response.json(
-          { error: 'Wealthfolio Rust + SQLite backend is not running.' },
-          { status: 503 },
-        );
-      }
-      try {
-        const snapshot = await backend.fetchLivePortfolioSnapshot(request.signal);
-        return Response.json(snapshot, {
-          status: 200,
-          headers: { 'Cache-Control': 'no-store' },
-        });
-      } catch (error) {
-        return Response.json(
-          { error: error instanceof Error ? error.message : 'Unable to read live Wealthfolio portfolio.' },
-          { status: 502 },
-        );
-      }
+      return handlePortfolioSnapshotEndpoint(request, {
+        backend,
+        rendererOrigin: renderer.origin,
+        resolveCookieHeader: async () => {
+          const cookieHeader = await buildProtocolCookieHeader(request.url, request.headers.get('cookie'));
+          return cookieHeader || undefined;
+        },
+      });
     }
 
     // Serve our on-demand Nimi overlay assets under /_nimi/*

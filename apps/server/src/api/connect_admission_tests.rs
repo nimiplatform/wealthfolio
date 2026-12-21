@@ -42,6 +42,7 @@ async fn connect_test_app() -> (
         mcp_enabled: false,
         mcp_audit_enabled: false,
         mcp_allowed_hosts: None,
+        nimi_host_key: None,
     };
     let state = crate::build_state(&config).await.unwrap();
     let root = WebProfiles::new(state.clone(), &config).unwrap();
@@ -396,6 +397,7 @@ async fn instance_logout_clears_active_pairing_session() {
         mcp_enabled: false,
         mcp_audit_enabled: false,
         mcp_allowed_hosts: None,
+        nimi_host_key: None,
     };
     let state = crate::build_state(&config).await.unwrap();
     let root = WebProfiles::new(state.clone(), &config).unwrap();

@@ -6,6 +6,24 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
+export const NIMI_HOST_KEY_HEADER = 'x-nimi-host-key';
+
+export interface WealthfolioSessionContext {
+  readonly cookieHeader?: string;
+  readonly profileScope?: string;
+}
+
+export class WealthfolioApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'WealthfolioApiError';
+  }
+}
+
 export interface WealthfolioBackendOptions {
   readonly appRoot: string;
   readonly userDataDir: string;
@@ -213,6 +231,51 @@ async function ensureSecretKeyFile(secretKeyPath: string): Promise<void> {
   await writeFile(secretKeyPath, `${key}\n`, { encoding: 'utf8', mode: 0o600 });
 }
 
+export function buildWealthfolioCorsOrigins(params: {
+  readonly packaged: boolean;
+  readonly port: number;
+  readonly rendererOrigin?: string;
+}): string[] {
+  const rendererOrigin = params.rendererOrigin || 'https://wealthfolio.invalid';
+  if (params.packaged) {
+    return Array.from(
+      new Set([
+        rendererOrigin,
+        `http://127.0.0.1:${params.port}`,
+      ]),
+    );
+  }
+  return Array.from(
+    new Set([
+      rendererOrigin,
+      'https://wealthfolio.invalid',
+      'http://127.0.0.1:4462',
+      `http://127.0.0.1:${params.port}`,
+    ]),
+  );
+}
+
+function extractCookieValue(cookieHeader: string | undefined, name: string): string | undefined {
+  if (!cookieHeader) {
+    return undefined;
+  }
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      const value = part.slice(idx + 1).trim();
+      return value || undefined;
+    }
+  }
+  return undefined;
+}
+
+function createProfileLockedError(
+  message = 'Wealthfolio profile is locked. Unlock your profile in Wealthfolio first.',
+): WealthfolioApiError {
+  return new WealthfolioApiError(423, message, 'WEALTHFOLIO_PROFILE_LOCKED');
+}
+
 export function buildWealthfolioServerEnv(
   params: {
     readonly port: number;
@@ -222,6 +285,7 @@ export function buildWealthfolioServerEnv(
     readonly addonsDir: string;
     readonly logsDir: string;
     readonly corsOrigins: readonly string[];
+    readonly nimiHostKey: string;
   },
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string | undefined> {
@@ -249,6 +313,7 @@ export function buildWealthfolioServerEnv(
     WF_ADDONS_DIR: params.addonsDir,
     WF_LOGS_DIR: params.logsDir,
     WF_CORS_ALLOW_ORIGINS: params.corsOrigins.join(','),
+    WF_NIMI_HOST_KEY: params.nimiHostKey,
     WF_DB_REQUIRE_ENCRYPTION: 'false',
     WF_AUTH_REQUIRED: 'false',
     WF_MCP_ENABLED: 'false',
@@ -257,6 +322,7 @@ export function buildWealthfolioServerEnv(
 
 async function waitForServerReady(
   baseUrl: string,
+  hostKey: string,
   signal: AbortSignal,
   timeoutMs: number,
 ): Promise<void> {
@@ -267,6 +333,9 @@ async function waitForServerReady(
     try {
       const resp = await fetch(readyUrl, {
         method: 'GET',
+        headers: {
+          [NIMI_HOST_KEY_HEADER]: hostKey,
+        },
         signal: AbortSignal.any([signal, AbortSignal.timeout(1_500)]),
       });
       if (resp.status === 200) {
@@ -290,8 +359,8 @@ export class WealthfolioBackend {
   private readonly logsDir: string;
   private readonly startupTimeoutMs: number;
   private readonly injectNimiOverlay: boolean;
-  private readonly internalBrowserId: string;
-  private profileScopeId?: string;
+  private readonly hostKey: string;
+  private activeCorsOrigins: readonly string[] = [];
   private ready: Promise<WealthfolioReadyState>;
   private activeState?: WealthfolioReadyState;
 
@@ -303,7 +372,7 @@ export class WealthfolioBackend {
     this.logsDir = path.join(this.dataDir, 'logs');
     this.startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
     this.injectNimiOverlay = options.injectNimiOverlay ?? true;
-    this.internalBrowserId = randomUUID();
+    this.hostKey = randomBytes(32).toString('hex');
     this.ready = this.start();
     this.ready.catch(() => this.stop());
   }
@@ -357,6 +426,10 @@ export class WealthfolioBackend {
     return this.activeState ?? null;
   }
 
+  getCorsOrigins(): readonly string[] {
+    return this.activeCorsOrigins;
+  }
+
   private async start(): Promise<WealthfolioReadyState> {
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await mkdir(this.addonsDir, { recursive: true, mode: 0o700 });
@@ -381,14 +454,12 @@ export class WealthfolioBackend {
     const port = await allocateLoopbackPort();
     this.lifetime.signal.throwIfAborted();
 
-    const corsOrigins = Array.from(
-      new Set([
-        ...(this.options.rendererOrigin ? [this.options.rendererOrigin] : []),
-        'https://wealthfolio.invalid',
-        'http://127.0.0.1:4462',
-        `http://127.0.0.1:${port}`,
-      ]),
-    );
+    const corsOrigins = buildWealthfolioCorsOrigins({
+      packaged: this.options.packaged,
+      port,
+      rendererOrigin: this.options.rendererOrigin,
+    });
+    this.activeCorsOrigins = corsOrigins;
 
     const env = buildWealthfolioServerEnv({
       port,
@@ -398,6 +469,7 @@ export class WealthfolioBackend {
       addonsDir: this.addonsDir,
       logsDir: this.logsDir,
       corsOrigins,
+      nimiHostKey: this.hostKey,
     });
 
     const child = spawn(binaryPath, [], {
@@ -436,7 +508,7 @@ export class WealthfolioBackend {
     const baseUrl = `http://127.0.0.1:${port}`;
     const bootSignal = AbortSignal.any([this.lifetime.signal, processExitController.signal]);
     try {
-      await waitForServerReady(baseUrl, bootSignal, this.startupTimeoutMs);
+      await waitForServerReady(baseUrl, this.hostKey, bootSignal, this.startupTimeoutMs);
     } catch (err) {
       if (exitError) {
         throw exitError;
@@ -456,21 +528,43 @@ export class WealthfolioBackend {
     };
     this.activeState = state;
 
-    // Warm up the default single-user profile session and read live app info
+    // Warm up the default single-user profile and read live app info using an
+    // ephemeral probe browser ID that is immediately locked/revoked so no
+    // independent unlocked session ever survives startup.
+    const probeCookie = `wf_browser=${randomUUID()}`;
+    let probeUnlocked = false;
     try {
-      await this.ensureProfileSession(bootSignal);
-      const infoRes = await this.apiRequest('/api/v1/app/info', '', { signal: bootSignal });
-      if (infoRes.ok) {
-        const info = (await infoRes.json()) as { version?: string; dbPath?: string };
-        if (typeof info.version === 'string' && info.version.trim()) {
-          version = info.version.trim();
-        }
-        if (typeof info.dbPath === 'string' && info.dbPath.trim()) {
-          activeDbPath = info.dbPath.trim();
+      const scopeId = await this.resolveUnlockedProfileScope(probeCookie, bootSignal);
+      if (scopeId) {
+        probeUnlocked = true;
+        const infoRes = await this.apiRequest('/api/v1/app/info', '', {
+          signal: bootSignal,
+          session: {
+            cookieHeader: probeCookie,
+            profileScope: scopeId,
+          },
+        });
+        if (infoRes.ok) {
+          const info = (await infoRes.json()) as { version?: string; dbPath?: string };
+          if (typeof info.version === 'string' && info.version.trim()) {
+            version = info.version.trim();
+          }
+          if (typeof info.dbPath === 'string' && info.dbPath.trim()) {
+            activeDbPath = info.dbPath.trim();
+          }
         }
       }
     } catch {
       // Non-fatal if profile is password-locked by user; UI will prompt to unlock.
+    } finally {
+      if (probeUnlocked) {
+        await this.apiRequest('/api/v1/profiles/lock_profile', '', {
+          method: 'POST',
+          body: {},
+          headers: { Cookie: probeCookie },
+          signal: bootSignal,
+        }).catch(() => undefined);
+      }
     }
 
     const readyState: WealthfolioReadyState = {
@@ -486,24 +580,21 @@ export class WealthfolioBackend {
     return this.ready;
   }
 
-  private async ensureProfileSession(signal?: AbortSignal): Promise<string | undefined> {
-    if (this.profileScopeId) {
-      return this.profileScopeId;
+  async resolveUnlockedProfileScope(
+    cookieHeader: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!extractCookieValue(cookieHeader, 'wf_browser')) {
+      return undefined;
     }
-    const state = this.activeState ?? (await this.ready);
-    const reqSignal = signal
-      ? AbortSignal.any([this.lifetime.signal, signal, AbortSignal.timeout(15_000)])
-      : AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)]);
-
-    const resp = await fetch(`${state.baseUrl}/api/v1/profiles/get_profile_state`, {
+    const resp = await this.apiRequest('/api/v1/profiles/get_profile_state', '', {
       method: 'POST',
+      body: {},
       headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Cookie: `wf_browser=${this.internalBrowserId}`,
+        Cookie: cookieHeader,
       },
-      body: '{}',
-      signal: reqSignal,
+      signal,
+      timeoutMs: 15_000,
     });
     if (!resp.ok) {
       return undefined;
@@ -513,8 +604,7 @@ export class WealthfolioBackend {
     };
     const scopeId = payload?.session?.scopeId;
     if (typeof scopeId === 'string' && scopeId.trim()) {
-      this.profileScopeId = scopeId.trim();
-      return this.profileScopeId;
+      return scopeId.trim();
     }
     return undefined;
   }
@@ -526,6 +616,7 @@ export class WealthfolioBackend {
       readonly method?: string;
       readonly body?: string | Record<string, unknown>;
       readonly headers?: Record<string, string>;
+      readonly session?: WealthfolioSessionContext;
       readonly signal?: AbortSignal;
       readonly timeoutMs?: number;
     } = {},
@@ -536,60 +627,40 @@ export class WealthfolioBackend {
       url.search = search.startsWith('?') ? search : `?${search}`;
     }
 
-    const needsProfileScope =
-      pathname.startsWith('/api/v1/')
-      && !pathname.startsWith('/api/v1/healthz')
-      && !pathname.startsWith('/api/v1/readyz')
-      && !pathname.startsWith('/api/v1/auth/')
-      && !pathname.startsWith('/api/v1/profiles/');
+    const headers = new Headers(init.headers);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/json');
+    }
+    if (init.session?.cookieHeader && !headers.has('Cookie')) {
+      headers.set('Cookie', init.session.cookieHeader);
+    }
+    if (init.session?.profileScope && !headers.has('x-wf-profile-scope')) {
+      headers.set('x-wf-profile-scope', init.session.profileScope);
+    }
+    headers.delete(NIMI_HOST_KEY_HEADER);
+    headers.set(NIMI_HOST_KEY_HEADER, this.hostKey);
 
-    const sendOnce = async (retryOnLock: boolean): Promise<Response> => {
-      let scopeId: string | undefined;
-      if (needsProfileScope) {
-        scopeId = await this.ensureProfileSession(init.signal);
+    let bodyText: string | undefined;
+    if (typeof init.body === 'string') {
+      bodyText = init.body;
+    } else if (init.body !== undefined) {
+      if (!headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
       }
+      bodyText = JSON.stringify(init.body);
+    }
 
-      const headers = new Headers(init.headers);
-      if (!headers.has('Accept')) {
-        headers.set('Accept', 'application/json');
-      }
-      if (!headers.has('Cookie')) {
-        headers.set('Cookie', `wf_browser=${this.internalBrowserId}`);
-      }
-      if (scopeId && !headers.has('x-wf-profile-scope')) {
-        headers.set('x-wf-profile-scope', scopeId);
-      }
+    const timeout = AbortSignal.timeout(init.timeoutMs ?? 20_000);
+    const signal = init.signal
+      ? AbortSignal.any([this.lifetime.signal, init.signal, timeout])
+      : AbortSignal.any([this.lifetime.signal, timeout]);
 
-      let bodyText: string | undefined;
-      if (typeof init.body === 'string') {
-        bodyText = init.body;
-      } else if (init.body !== undefined) {
-        if (!headers.has('Content-Type')) {
-          headers.set('Content-Type', 'application/json');
-        }
-        bodyText = JSON.stringify(init.body);
-      }
-
-      const timeout = AbortSignal.timeout(init.timeoutMs ?? 20_000);
-      const signal = init.signal
-        ? AbortSignal.any([this.lifetime.signal, init.signal, timeout])
-        : AbortSignal.any([this.lifetime.signal, timeout]);
-
-      const resp = await fetch(url, {
-        method: init.method ?? 'GET',
-        headers,
-        ...(bodyText !== undefined ? { body: bodyText } : {}),
-        signal,
-      });
-
-      if (resp.status === 423 && retryOnLock && needsProfileScope) {
-        this.profileScopeId = undefined;
-        return sendOnce(false);
-      }
-      return resp;
-    };
-
-    return sendOnce(true);
+    return fetch(url, {
+      method: init.method ?? 'GET',
+      headers,
+      ...(bodyText !== undefined ? { body: bodyText } : {}),
+      signal,
+    });
   }
 
   async apiJson<T>(
@@ -597,6 +668,8 @@ export class WealthfolioBackend {
     init: {
       readonly method?: string;
       readonly body?: string | Record<string, unknown>;
+      readonly headers?: Record<string, string>;
+      readonly session?: WealthfolioSessionContext;
       readonly search?: string;
       readonly signal?: AbortSignal;
       readonly timeoutMs?: number;
@@ -604,8 +677,12 @@ export class WealthfolioBackend {
   ): Promise<T> {
     const resp = await this.apiRequest(pathname, init.search ?? '', init);
     if (!resp.ok) {
+      if (resp.status === 423) {
+        throw createProfileLockedError();
+      }
       const text = await resp.text().catch(() => '');
-      throw new Error(
+      throw new WealthfolioApiError(
+        resp.status,
         `Wealthfolio API ${init.method ?? 'GET'} ${pathname} failed (${resp.status}): ${text.trim() || resp.statusText}`,
       );
     }
@@ -616,17 +693,51 @@ export class WealthfolioBackend {
     return JSON.parse(raw) as T;
   }
 
-  async fetchLivePortfolioSnapshot(signal?: AbortSignal): Promise<WealthfolioLiveSnapshot> {
+  async fetchLivePortfolioSnapshot(
+    signal?: AbortSignal,
+    session?: WealthfolioSessionContext,
+  ): Promise<WealthfolioLiveSnapshot> {
+    const cookieHeader = session?.cookieHeader?.trim();
+    if (!cookieHeader || !extractCookieValue(cookieHeader, 'wf_browser')) {
+      throw createProfileLockedError(
+        'Wealthfolio profile is locked. Open and unlock your profile in Wealthfolio first.',
+      );
+    }
+
+    let profileScope = session?.profileScope?.trim() || undefined;
+    if (!profileScope) {
+      profileScope = await this.resolveUnlockedProfileScope(cookieHeader, signal);
+    }
+    if (!profileScope) {
+      throw createProfileLockedError();
+    }
+
+    const activeSession: WealthfolioSessionContext = {
+      cookieHeader,
+      profileScope,
+    };
+
+    const rethrowIfLocked = <T>(fallback: T) => (error: unknown): T => {
+      if (error instanceof WealthfolioApiError && error.status === 423) {
+        throw error;
+      }
+      return fallback;
+    };
+
     const fetchHoldingsWithRetry = async (): Promise<unknown[]> => {
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const resp = await this.apiRequest('/api/v1/holdings/query', '', {
           method: 'POST',
           body: { filter: { type: 'all' }, includeClosed: false },
+          session: activeSession,
           signal,
         });
         if (resp.ok) {
           const parsed = (await resp.json()) as unknown;
           return Array.isArray(parsed) ? parsed : [];
+        }
+        if (resp.status === 423) {
+          throw createProfileLockedError();
         }
         if (resp.status !== 503) {
           return [];
@@ -645,31 +756,39 @@ export class WealthfolioBackend {
       incomeRaw,
       activitiesRaw,
     ] = await Promise.all([
-      this.apiJson<Record<string, unknown>>('/api/v1/settings', { signal }).catch(
-        () => ({}) as Record<string, unknown>,
-      ),
-      this.apiJson<unknown[]>('/api/v1/accounts', { signal }),
-      fetchHoldingsWithRetry().catch(() => [] as unknown[]),
+      this.apiJson<Record<string, unknown>>('/api/v1/settings', {
+        session: activeSession,
+        signal,
+      }).catch(rethrowIfLocked({} as Record<string, unknown>)),
+      this.apiJson<unknown[]>('/api/v1/accounts', {
+        session: activeSession,
+        signal,
+      }),
+      fetchHoldingsWithRetry().catch(rethrowIfLocked([] as unknown[])),
       this.apiJson<Record<string, unknown>>('/api/v1/valuations/current/query', {
         method: 'POST',
         body: { filter: { type: 'all' }, includeAccounts: true },
+        session: activeSession,
         signal,
-      }).catch(() => ({}) as Record<string, unknown>),
+      }).catch(rethrowIfLocked({} as Record<string, unknown>)),
       this.apiJson<Record<string, unknown>>('/api/v1/allocations/query', {
         method: 'POST',
         body: { filter: { type: 'all' } },
+        session: activeSession,
         signal,
-      }).catch(() => ({}) as Record<string, unknown>),
+      }).catch(rethrowIfLocked({} as Record<string, unknown>)),
       this.apiJson<unknown[]>('/api/v1/income/summary/query', {
         method: 'POST',
         body: { filter: { type: 'all' } },
+        session: activeSession,
         signal,
-      }).catch(() => [] as unknown[]),
+      }).catch(rethrowIfLocked([] as unknown[])),
       this.apiJson<Record<string, unknown>>('/api/v1/activities/search', {
         method: 'POST',
         body: { page: 0, pageSize: 50, sort: { id: 'date', desc: true } },
+        session: activeSession,
         signal,
-      }).catch(() => ({ data: [], meta: { totalRowCount: 0 } }) as Record<string, unknown>),
+      }).catch(rethrowIfLocked({ data: [], meta: { totalRowCount: 0 } } as Record<string, unknown>)),
     ]);
 
     const todayIso = new Date().toISOString().slice(0, 10);
@@ -1032,6 +1151,8 @@ export class WealthfolioBackend {
     if (!headers.has('origin') && request.method !== 'GET' && request.method !== 'HEAD') {
       headers.set('origin', rendererOrigin);
     }
+    headers.delete(NIMI_HOST_KEY_HEADER);
+    headers.set(NIMI_HOST_KEY_HEADER, this.hostKey);
 
     const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
     const upstream = await fetch(targetUrl, {
@@ -1075,7 +1196,6 @@ export class WealthfolioBackend {
       this.lifetime.abort();
     }
     this.activeState = undefined;
-    this.profileScopeId = undefined;
     const child = this.child;
     this.child = undefined;
     if (child && !child.killed && child.exitCode === null) {
@@ -1093,7 +1213,6 @@ export class WealthfolioBackend {
       this.lifetime.abort();
     }
     this.activeState = undefined;
-    this.profileScopeId = undefined;
     this.child = undefined;
 
     if (!child || child.exitCode !== null) {
@@ -1142,5 +1261,51 @@ export class WealthfolioBackend {
     }
 
     await waitForExit(3_000);
+  }
+}
+
+export async function handlePortfolioSnapshotEndpoint(
+  request: Request,
+  options: {
+    readonly backend: WealthfolioBackend | undefined;
+    readonly rendererOrigin: string;
+    readonly resolveCookieHeader?: () => Promise<string | undefined>;
+    readonly cookieHeader?: string;
+  },
+): Promise<Response> {
+  const origin = request.headers.get('origin');
+  if ((origin && origin !== options.rendererOrigin) || request.headers.get('sec-fetch-site') === 'cross-site') {
+    return new Response(null, { status: 403 });
+  }
+  if (!options.backend) {
+    return Response.json(
+      { error: 'Wealthfolio Rust + SQLite backend is not running.' },
+      { status: 503 },
+    );
+  }
+  try {
+    const cookieHeader = options.resolveCookieHeader
+      ? await options.resolveCookieHeader()
+      : options.cookieHeader;
+    const profileScope = request.headers.get('x-wf-profile-scope')?.trim() || undefined;
+    const snapshot = await options.backend.fetchLivePortfolioSnapshot(request.signal, {
+      cookieHeader: cookieHeader || undefined,
+      profileScope,
+    });
+    return Response.json(snapshot, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  } catch (error) {
+    if (error instanceof WealthfolioApiError && error.status === 423) {
+      return Response.json(
+        { error: error.message, code: error.code ?? 'WEALTHFOLIO_PROFILE_LOCKED' },
+        { status: 423, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+    return Response.json(
+      { error: error instanceof Error ? error.message : 'Unable to read live Wealthfolio portfolio.' },
+      { status: 502 },
+    );
   }
 }

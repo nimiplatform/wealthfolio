@@ -203,6 +203,7 @@ mod tests {
             mcp_enabled: false,
             mcp_audit_enabled: false,
             mcp_allowed_hosts: None,
+            nimi_host_key: None,
         };
         let state = crate::build_state(&config).await.unwrap();
         let root = WebProfiles::new(state, &config).unwrap();

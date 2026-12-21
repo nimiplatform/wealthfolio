@@ -115,7 +115,83 @@ fn application_csp(auth_url: Option<&str>) -> HeaderValue {
     HeaderValue::from_str(&policy).unwrap_or_else(|_| HeaderValue::from_static(SERVER_CSP))
 }
 
+pub const NIMI_HOST_KEY_HEADER: &str = "x-nimi-host-key";
+
+#[derive(Clone)]
+pub struct NimiHostGuard {
+    expected_key: Option<Arc<str>>,
+    allowed_origins: Arc<Vec<String>>,
+}
+
+impl NimiHostGuard {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            expected_key: config.nimi_host_key.as_deref().map(Arc::from),
+            allowed_origins: Arc::new(config.cors_allow.clone()),
+        }
+    }
+}
+
+pub async fn require_nimi_host_key(
+    axum::extract::State(guard): axum::extract::State<NimiHostGuard>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    use axum::response::IntoResponse;
+    use subtle::ConstantTimeEq;
+
+    let Some(expected) = guard.expected_key.as_deref() else {
+        return next.run(request).await;
+    };
+
+    let mut key_values = request.headers().get_all(NIMI_HOST_KEY_HEADER).iter();
+    let provided = match (key_values.next(), key_values.next()) {
+        (Some(val), None) => val.as_bytes(),
+        _ => return axum::http::StatusCode::FORBIDDEN.into_response(),
+    };
+
+    if !bool::from(expected.as_bytes().ct_eq(provided)) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut origin_values = request.headers().get_all(axum::http::header::ORIGIN).iter();
+    match (origin_values.next(), origin_values.next()) {
+        (None, _) => {}
+        (Some(origin_header), None) => {
+            let Ok(origin) = origin_header.to_str() else {
+                return axum::http::StatusCode::FORBIDDEN.into_response();
+            };
+            if !guard
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+            {
+                return axum::http::StatusCode::FORBIDDEN.into_response();
+            }
+        }
+        _ => return axum::http::StatusCode::FORBIDDEN.into_response(),
+    }
+
+    next.run(request).await
+}
+
 pub async fn security_headers(request: Request<Body>, next: Next) -> Response {
+    security_headers_inner(request, next, true).await
+}
+
+pub async fn security_headers_with_config(
+    axum::extract::State(allow_static_wildcard_cors): axum::extract::State<bool>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    security_headers_inner(request, next, allow_static_wildcard_cors).await
+}
+
+async fn security_headers_inner(
+    request: Request<Body>,
+    next: Next,
+    allow_static_wildcard_cors: bool,
+) -> Response {
     let path = request.uri().path().to_string();
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -129,7 +205,7 @@ pub async fn security_headers(request: Request<Body>, next: Next) -> Response {
         application_csp(auth_url.as_deref())
     };
     headers.insert(HeaderName::from_static("content-security-policy"), csp);
-    if !path.starts_with("/api/") && !path.starts_with("/mcp") {
+    if allow_static_wildcard_cors && !path.starts_with("/api/") && !path.starts_with("/mcp") {
         headers.insert(
             HeaderName::from_static("access-control-allow-origin"),
             HeaderValue::from_static("*"),
@@ -285,8 +361,13 @@ fn app_router_with_profiles(
         );
     }
 
+    let host_guard = NimiHostGuard::from_config(config);
     Ok(router
         .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            host_guard,
+            require_nimi_host_key,
+        ))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(
@@ -517,6 +598,109 @@ mod security_header_tests {
         assert!(csp.contains("style-src 'self' 'unsafe-inline' blob:"));
         assert!(csp.contains("font-src 'self' data: blob:"));
         assert!(csp.contains("media-src 'self' data: blob:"));
+    }
+
+    #[tokio::test]
+    async fn nimi_host_key_guard_enforces_key_and_origin_and_suppresses_static_wildcard_cors() {
+        const TEST_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let guard = NimiHostGuard {
+            expected_key: Some(Arc::from(TEST_KEY)),
+            allowed_origins: Arc::new(vec![
+                "https://wealthfolio.invalid".to_string(),
+                "http://127.0.0.1:45555".to_string(),
+            ]),
+        };
+        let app = Router::new()
+            .route("/", get(|| async { "index" }))
+            .route("/api/v1/accounts", get(|| async { "[]" }))
+            .layer(axum::middleware::from_fn_with_state(
+                false,
+                security_headers_with_config,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                guard,
+                require_nimi_host_key,
+            ));
+
+        // 1. Missing host key returns 403 with no ACAO header
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/accounts")
+                    .header("origin", "http://127.0.0.1:4462")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(missing.headers().get("access-control-allow-origin").is_none());
+
+        // 2. Wrong host key returns 403
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/accounts")
+                    .header(NIMI_HOST_KEY_HEADER, "wrong-key-value")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 3. Valid host key with disallowed dev origin returns 403 with no ACAO
+        let disallowed_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/accounts")
+                    .header(NIMI_HOST_KEY_HEADER, TEST_KEY)
+                    .header("origin", "http://127.0.0.1:4462")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disallowed_origin.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(disallowed_origin
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        // 4. Valid host key with allowed production origin succeeds
+        let allowed_api = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/accounts")
+                    .header(NIMI_HOST_KEY_HEADER, TEST_KEY)
+                    .header("origin", "https://wealthfolio.invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_api.status(), axum::http::StatusCode::OK);
+
+        // 5. Static route does NOT emit Access-Control-Allow-Origin: * when host key is configured
+        let static_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(NIMI_HOST_KEY_HEADER, TEST_KEY)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), axum::http::StatusCode::OK);
+        assert!(static_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
     }
 }
 

@@ -120,13 +120,22 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Authentication disabled");
     }
     let static_dir = std::path::PathBuf::from(&config.static_dir);
+    let allow_static_wildcard_cors = config.nimi_host_key.is_none();
+    let host_guard = api::NimiHostGuard::from_config(&config);
     let router = api::app_router_from_config(&config)
         .await
         .inspect_err(|error| {
             tracing::error!(error = %format!("{error:#}"), "Server startup failed; no requests were served");
         })?
         .fallback_service(static_files::router(&static_dir))
-        .layer(axum::middleware::from_fn(api::security_headers));
+        .layer(axum::middleware::from_fn_with_state(
+            allow_static_wildcard_cors,
+            api::security_headers_with_config,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            host_guard,
+            api::require_nimi_host_key,
+        ));
     tracing::info!("Listening on {}", listener.local_addr()?);
     let result = axum::serve(
         listener,

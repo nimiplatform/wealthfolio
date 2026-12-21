@@ -47,6 +47,10 @@ pub struct Config {
     /// headers cross-site, so DNS rebinding gains nothing). Deployments
     /// that want strict Host pinning set WF_MCP_ALLOWED_HOSTS explicitly.
     pub mcp_allowed_hosts: Option<Vec<String>>,
+    /// Optional shared host secret (`WF_NIMI_HOST_KEY`) required in the
+    /// `x-nimi-host-key` request header on every route when embedded inside
+    /// the Nimi desktop host.
+    pub nimi_host_key: Option<String>,
 }
 
 impl Config {
@@ -135,10 +139,30 @@ impl Config {
             })
             .filter(|hosts| !hosts.is_empty());
 
-        // When auth is enabled, wildcard CORS is incompatible with credentials
-        if auth.is_some() && cors_allow.iter().any(|o| o == "*") {
+        let nimi_host_key = match std::env::var("WF_NIMI_HOST_KEY") {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    anyhow::ensure!(
+                        trimmed.len() >= 32,
+                        "WF_NIMI_HOST_KEY must be at least 32 characters when set"
+                    );
+                    anyhow::ensure!(
+                        axum::http::HeaderValue::from_str(&trimmed).is_ok(),
+                        "WF_NIMI_HOST_KEY must be a valid HTTP header value"
+                    );
+                    Some(trimmed)
+                }
+            }
+            Err(_) => None,
+        };
+
+        // When auth or Nimi host key is enabled, wildcard CORS is disallowed
+        if (auth.is_some() || nimi_host_key.is_some()) && cors_allow.iter().any(|o| o == "*") {
             anyhow::bail!(
-                "WF_CORS_ALLOW_ORIGINS cannot be \"*\" when authentication is enabled. \
+                "WF_CORS_ALLOW_ORIGINS cannot be \"*\" when authentication or WF_NIMI_HOST_KEY is enabled. \
                  Set explicit origins, e.g. WF_CORS_ALLOW_ORIGINS=https://my.domain.com"
             );
         }
@@ -199,6 +223,7 @@ impl Config {
             mcp_enabled,
             mcp_audit_enabled,
             mcp_allowed_hosts,
+            nimi_host_key,
         };
         let _ = crate::api::cors_layer(&config)?;
         Ok(config)
@@ -441,6 +466,20 @@ mod tests {
                     ("WF_OIDC_CLIENT_ID", "client"),
                     ("WF_OIDC_REDIRECT_URL", "https://app.example/callback"),
                 ],
+            ),
+            (
+                "WF_NIMI_HOST_KEY must be at least 32",
+                &[
+                    ("WF_NIMI_HOST_KEY", "too-short"),
+                    ("WF_CORS_ALLOW_ORIGINS", "https://wealthfolio.invalid"),
+                ],
+            ),
+            (
+                "cannot be",
+                &[(
+                    "WF_NIMI_HOST_KEY",
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )],
             ),
         ];
         for (expected, env) in cases {

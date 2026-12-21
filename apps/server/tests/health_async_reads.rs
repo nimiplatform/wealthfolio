@@ -128,6 +128,7 @@ async fn fresh_health_reads_history_off_the_async_worker_and_populates_its_cache
         mcp_enabled: false,
         mcp_audit_enabled: true,
         mcp_allowed_hosts: None,
+        nimi_host_key: None,
     };
     let state = build_state(&config).await.unwrap();
     tokio::task::yield_now().await;

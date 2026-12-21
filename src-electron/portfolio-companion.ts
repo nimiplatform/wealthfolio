@@ -1,6 +1,10 @@
 import type { NimiElectronAppBusinessServices } from '@nimiplatform/kit/shell/electron/main';
 import type { NimiIntegrationProviderCall, NimiIntegrationProviderOperation } from '@nimiplatform/sdk/app';
-import type { WealthfolioLiveSnapshot } from './backend.js';
+import {
+  WealthfolioApiError,
+  type WealthfolioLiveSnapshot,
+  type WealthfolioSessionContext,
+} from './backend.js';
 
 export type PortfolioIntegrationClient = Pick<
   NimiElectronAppBusinessServices['integration'],
@@ -8,8 +12,13 @@ export type PortfolioIntegrationClient = Pick<
 >;
 
 export interface PortfolioSnapshotSource {
-  fetchLivePortfolioSnapshot(signal?: AbortSignal): Promise<WealthfolioLiveSnapshot>;
+  fetchLivePortfolioSnapshot(
+    signal?: AbortSignal,
+    session?: WealthfolioSessionContext,
+  ): Promise<WealthfolioLiveSnapshot>;
 }
+
+export type PortfolioSessionResolver = () => Promise<WealthfolioSessionContext | undefined>;
 
 export const WEALTHFOLIO_PORTFOLIO_INTEGRATION_ID =
   'io.github.nimiplatform.wealthfolio.portfolio.v1';
@@ -374,6 +383,7 @@ export class PortfolioCompanion {
   constructor(
     private readonly integration: PortfolioIntegrationClient,
     private readonly source: PortfolioSnapshotSource,
+    private readonly resolveSession?: PortfolioSessionResolver,
   ) {}
 
   getTargetRef(): string | undefined {
@@ -434,7 +444,8 @@ export class PortfolioCompanion {
 
     if (operation === WEALTHFOLIO_GET_SUMMARY_OP) {
       assertOnlyAllowedKeys(input, []);
-      const snapshot = await this.source.fetchLivePortfolioSnapshot(signal);
+      const session = this.resolveSession ? await this.resolveSession() : undefined;
+      const snapshot = await this.source.fetchLivePortfolioSnapshot(signal, session);
       return selectPortfolioSummaryFromLiveSnapshot(snapshot);
     }
 
@@ -468,7 +479,8 @@ export class PortfolioCompanion {
         includeCash = input.includeCash;
       }
 
-      const snapshot = await this.source.fetchLivePortfolioSnapshot(signal);
+      const session = this.resolveSession ? await this.resolveSession() : undefined;
+      const snapshot = await this.source.fetchLivePortfolioSnapshot(signal, session);
       return selectPortfolioHoldingsFromLiveSnapshot(snapshot, {
         accountId,
         accountName,
@@ -503,9 +515,15 @@ export class PortfolioCompanion {
       try {
         resultJson = JSON.stringify(await this.dispatch(call, controller.signal));
       } catch (error) {
-        errorCode = error instanceof Error && /^WEALTHFOLIO_[A-Z0-9_]+$/u.test(error.message)
-          ? error.message
-          : 'WEALTHFOLIO_OPERATION_FAILED';
+        if (error instanceof WealthfolioApiError && error.status === 423) {
+          errorCode = error.code && /^WEALTHFOLIO_[A-Z0-9_]+$/u.test(error.code)
+            ? error.code
+            : 'WEALTHFOLIO_PROFILE_LOCKED';
+        } else {
+          errorCode = error instanceof Error && /^WEALTHFOLIO_[A-Z0-9_]+$/u.test(error.message)
+            ? error.message
+            : 'WEALTHFOLIO_OPERATION_FAILED';
+        }
       }
       if (controller.signal.aborted || this.lifetime.signal.aborted) {
         return;
