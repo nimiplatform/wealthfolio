@@ -93,12 +93,16 @@ async function waitForHoldingsToReflect(
   backend: WealthfolioBackend,
   session: WealthfolioSessionContext,
   expectedSymbol: string,
+  expectedCash: number,
   timeoutMs = 15_000,
 ): Promise<Awaited<ReturnType<WealthfolioBackend['fetchLivePortfolioSnapshot']>>> {
   const deadline = Date.now() + timeoutMs;
   let lastSnapshot = await backend.fetchLivePortfolioSnapshot(undefined, session);
   while (Date.now() < deadline) {
+    // The worker can publish holdings before the matching cash balance.
     if (
+      lastSnapshot.activityCount >= 3 &&
+      Math.abs(lastSnapshot.totalCash - expectedCash) < 0.5 &&
       lastSnapshot.holdings.some(
         (h) => !h.isCash && h.symbol.toUpperCase() === expectedSymbol.toUpperCase() && h.quantity > 0,
       )
@@ -467,7 +471,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine, Host Security & Portfo
     expect(quoteResp.status).toBeLessThan(300);
 
     // 5. Wait for the Rust portfolio engine's domain-event worker to project live holdings
-    const liveBeforeRestart = await waitForHoldingsToReflect(backend!, rendererSession, 'VTI');
+    const liveBeforeRestart = await waitForHoldingsToReflect(backend!, rendererSession, 'VTI', 5042.5);
     expect(liveBeforeRestart.accountCount).toBe(1);
     expect(liveBeforeRestart.activityCount).toBeGreaterThanOrEqual(3);
     const vtiBefore = liveBeforeRestart.holdings.find((h) => !h.isCash && h.symbol === 'VTI');
@@ -717,7 +721,7 @@ describe('Real Upstream Wealthfolio Rust + SQLite Engine, Host Security & Portfo
     );
     expect(accountsAfter.some((a) => a.id === createdAccountId && a.name === 'Vanguard Taxable Brokerage')).toBe(true);
 
-    const liveAfterRestart = await waitForHoldingsToReflect(backend, rendererSession, 'VTI');
+    const liveAfterRestart = await waitForHoldingsToReflect(backend, rendererSession, 'VTI', 5042.5);
     expect(liveAfterRestart.accountCount).toBe(1);
     expect(liveAfterRestart.holdingCount).toBe(1);
     expect(liveAfterRestart.activityCount).toBeGreaterThanOrEqual(3);
