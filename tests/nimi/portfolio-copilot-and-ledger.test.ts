@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NimiRequireRuntimeResult } from '@nimiplatform/app-shell';
 import {
+  attachWealthfolioShellLifecycle,
+  type WealthfolioShellSnapshotLike,
+  type WealthfolioShellTargetLike,
+} from '../../src-nimi/shell-lifecycle.js';
+import {
   ANALYST_SLOT_ID,
   buildEzBookkeepingPayloadForActivity,
   buildPortfolioAnalysisMessages,
@@ -336,5 +341,178 @@ describe('Wealthfolio AI Portfolio Analyst & ezBookkeeping Ledger Consumer', () 
       expect(listed.targets).toHaveLength(3);
       expect(listed.targets.find((t) => t.targetRef === 'target:ezb-denied')?.canRecord).toBe(false);
     }
+  });
+});
+
+describe('App Shell 0.28.0 Wealthfolio lifecycle & monotonic accountEpoch write-back protection', () => {
+  const makeMockShell = (
+    initialSnapshot: WealthfolioShellSnapshotLike | null = null,
+  ): EventTarget & WealthfolioShellTargetLike & { snapshot: WealthfolioShellSnapshotLike | null } => {
+    const target = new EventTarget() as EventTarget & WealthfolioShellTargetLike & {
+      snapshot: WealthfolioShellSnapshotLike | null;
+    };
+    target.snapshot = initialSnapshot;
+    return target;
+  };
+
+  it('enforces late-mount snapshot.revoked === true immediately and never treats snapshot.view === null without revocation as revocation', () => {
+    const revokedShell = makeMockShell({ revoked: true, view: null });
+    const cleared: Array<{ reason: string; epoch: number }> = [];
+    const revokedCtrl = attachWealthfolioShellLifecycle(revokedShell, {
+      onSessionCleared: (reason, epoch) => cleared.push({ reason, epoch }),
+    });
+    expect(cleared).toEqual([{ reason: 'revoked', epoch: 1 }]);
+    expect(revokedCtrl.getAccountEpoch()).toBe(1);
+    expect(revokedCtrl.getActiveViewKey()).toBeNull();
+    revokedCtrl.detach();
+
+    const guestShell = makeMockShell({ revoked: false, view: null });
+    const onGuestClear = vi.fn();
+    const guestCtrl = attachWealthfolioShellLifecycle(guestShell, {
+      onSessionCleared: onGuestClear,
+    });
+    guestShell.dispatchEvent(
+      new CustomEvent('nimi:state-change', { detail: { snapshot: { revoked: false, view: null } } }),
+    );
+    expect(onGuestClear).not.toHaveBeenCalled();
+    expect(guestCtrl.getAccountEpoch()).toBe(0);
+    guestCtrl.detach();
+  });
+
+  it('preserves local portfolio state across first-time connect (retained: false) & transient disconnect, tracks stable viewKey, and guards AI analysis streams with monotonic accountEpoch on session-changed & direct viewKey switch', async () => {
+    const shell = makeMockShell({ revoked: false, view: null });
+    const onConnected = vi.fn();
+    const onTransientDisconnect = vi.fn();
+    const cleared: Array<{ reason: string; epoch: number }> = [];
+
+    const lifecycle = attachWealthfolioShellLifecycle(shell, {
+      onConnected,
+      onTransientDisconnect,
+      onSessionCleared: (reason, epoch) => cleared.push({ reason, epoch }),
+    });
+
+    // 1. First-time connect (`retained: false`) -> MUST NOT clear session/drafts
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-1' },
+          viewKey: 'view-wf-a',
+          retained: false,
+          reason: 'connected',
+        },
+      }),
+    );
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getActiveViewKey()).toBe('view-wf-a');
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 2. Transient disconnect (`retained: true`, same viewKey) -> aborts active stream without clearing local financial data
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: 'view-wf-a',
+          retained: true,
+          reason: 'transient-disconnect',
+        },
+      }),
+    );
+    expect(onTransientDisconnect).toHaveBeenCalledTimes(1);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 3. Reconnect on SAME stable viewKey with NEW ephemeral scope.viewKey -> MUST NOT clear
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-2' },
+          viewKey: 'view-wf-a',
+          retained: true,
+          reason: 'connected',
+        },
+      }),
+    );
+    expect(onConnected).toHaveBeenCalledTimes(2);
+    expect(cleared).toEqual([]);
+    expect(lifecycle.getAccountEpoch()).toBe(0);
+
+    // 4. Direct connected viewKey switch (`view-wf-a` -> `view-wf-b`) clears old session & blocks stale stream write-back
+    const epochBeforeSwitch = lifecycle.getAccountEpoch();
+    let releaseStaleStream!: () => void;
+    const writtenDeltas: string[] = [];
+    const abortCtrl = new AbortController();
+
+    const analysisPromise = runPortfolioAnalysisStream({
+      prompt: 'Check synthetic portfolio concentration',
+      snapshot: SAMPLE_SNAPSHOT,
+      signal: abortCtrl.signal,
+      onDelta: (text) => {
+        if (lifecycle.isCurrentEpoch(epochBeforeSwitch)) {
+          writtenDeltas.push(text);
+        }
+      },
+      requireRuntimeFn: vi.fn().mockResolvedValue({
+        ok: true,
+        scope: {
+          signal: new AbortController().signal,
+          client: {
+            ai: {
+              text: {
+                streamTurn: vi.fn().mockResolvedValue({
+                  cancel: vi.fn(),
+                  async *[Symbol.asyncIterator]() {
+                    await new Promise<void>((resolve) => {
+                      releaseStaleStream = resolve;
+                    });
+                    yield { type: 'delta', text: 'STALE_ACCOUNT_A_PORTFOLIO_ANALYSIS' };
+                    yield { type: 'completed' };
+                  },
+                }),
+              },
+            },
+          },
+        },
+      } as unknown as NimiRequireRuntimeResult),
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: { viewKey: 'connection-3' },
+          viewKey: 'view-wf-b',
+          retained: false,
+          reason: 'connected',
+        },
+      }),
+    );
+    abortCtrl.abort();
+    releaseStaleStream();
+    await analysisPromise;
+
+    expect(cleared).toEqual([{ reason: 'view-switched', epoch: 1 }]);
+    expect(lifecycle.isCurrentEpoch(epochBeforeSwitch)).toBe(false);
+    expect(lifecycle.getActiveViewKey()).toBe('view-wf-b');
+    expect(writtenDeltas).toEqual([]);
+
+    // 5. `session-changed` clears session & increments monotonic accountEpoch
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: 'session-changed',
+        },
+      }),
+    );
+    expect(cleared).toEqual([
+      { reason: 'view-switched', epoch: 1 },
+      { reason: 'session-changed', epoch: 2 },
+    ]);
+    expect(lifecycle.getAccountEpoch()).toBe(2);
+    expect(lifecycle.getActiveViewKey()).toBeNull();
+    lifecycle.detach();
   });
 });

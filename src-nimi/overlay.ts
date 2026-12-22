@@ -1,4 +1,5 @@
-import { initNimiShellForWealthfolio } from './shell-bootstrap.js';
+import type { NimiShellElement } from '@nimiplatform/app-shell';
+import { attachWealthfolioShellLifecycle, initNimiShellForWealthfolio } from './shell-bootstrap.js';
 import {
   fetchLivePortfolioSnapshot,
   isEzBookkeepingSyncableActivity,
@@ -35,7 +36,7 @@ function createElement<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function mountPortfolioAnalystDrawer(): void {
+function mountPortfolioAnalystDrawer(shell: NimiShellElement | null): void {
   if (document.getElementById('wf-nimi-analyst-root')) {
     return;
   }
@@ -162,7 +163,9 @@ function mountPortfolioAnalystDrawer(): void {
 
   let latestSnapshot: WealthfolioLivePortfolioSnapshot | null = null;
   let syncableActivities: WealthfolioActivityView[] = [];
-  let activeAbort: AbortController | null = null;
+  let activeAnalysisAbort: AbortController | null = null;
+  let activeLedgerAbort: AbortController | null = null;
+  let snapshotEpoch = 0;
   let boundLedgerTargetRef: string | undefined;
 
   const presetPrompts = [
@@ -305,9 +308,24 @@ function mountPortfolioAnalystDrawer(): void {
     }
   };
 
+  const abortActiveWork = () => {
+    if (activeAnalysisAbort) {
+      activeAnalysisAbort.abort();
+      activeAnalysisAbort = null;
+    }
+    if (activeLedgerAbort) {
+      activeLedgerAbort.abort();
+      activeLedgerAbort = null;
+    }
+    runBtn.disabled = false;
+    cancelBtn.hidden = true;
+    discoverBtn.disabled = false;
+    recordBtn.disabled = syncableActivities.length === 0;
+  };
+
   const clearCachedPortfolioState = (message?: string) => {
-    activeAbort?.abort();
-    activeAbort = null;
+    snapshotEpoch += 1;
+    abortActiveWork();
     latestSnapshot = null;
     syncableActivities = [];
     activitySelect.replaceChildren();
@@ -323,15 +341,25 @@ function mountPortfolioAnalystDrawer(): void {
     }
   };
 
-  const loadSnapshot = async () => {
+  const loadSnapshot = async (): Promise<boolean> => {
+    const reqSnapshotEpoch = snapshotEpoch;
     summaryBox.textContent = 'Reading live portfolio from Wealthfolio SQLite...';
     try {
-      latestSnapshot = await fetchLivePortfolioSnapshot();
+      const snapshot = await fetchLivePortfolioSnapshot();
+      if (reqSnapshotEpoch !== snapshotEpoch) {
+        return false;
+      }
+      latestSnapshot = snapshot;
       renderSummary(latestSnapshot);
+      return true;
     } catch (error) {
+      if (reqSnapshotEpoch !== snapshotEpoch) {
+        return false;
+      }
       clearCachedPortfolioState(
         error instanceof Error ? error.message : 'Unable to read live Wealthfolio portfolio.',
       );
+      return false;
     }
   };
 
@@ -339,22 +367,25 @@ function mountPortfolioAnalystDrawer(): void {
     clearCachedPortfolioState('Wealthfolio profile is locked. Unlock your profile in Wealthfolio first.');
   });
 
-  const shellEl = document.querySelector('nimi-shell');
   const clearNimiSessionScopedState = () => {
-    activeAbort?.abort();
-    activeAbort = null;
+    abortActiveWork();
     boundLedgerTargetRef = undefined;
     populateTargets([]);
     ledgerStatus.textContent = '';
     outputBox.hidden = true;
     outputBox.textContent = '';
+    setNotice(null);
   };
-  shellEl?.addEventListener('nimi:revoked', clearNimiSessionScopedState);
-  shellEl?.addEventListener('nimi:scope-change', (event: Event) => {
-    const detail = (event as CustomEvent<{ scope?: unknown; retained?: boolean }>).detail;
-    if (!detail?.scope && detail?.retained !== true) {
+
+  const shellLifecycle = attachWealthfolioShellLifecycle(shell, {
+    onTransientDisconnect: () => {
+      // Abort dropped in-flight network requests while preserving user prompt draft,
+      // completed analysis, and local Wealthfolio SQLite portfolio data.
+      abortActiveWork();
+    },
+    onSessionCleared: () => {
       clearNimiSessionScopedState();
-    }
+    },
   });
 
   const openModal = () => {
@@ -366,8 +397,7 @@ function mountPortfolioAnalystDrawer(): void {
   };
 
   const closeModal = () => {
-    activeAbort?.abort();
-    activeAbort = null;
+    abortActiveWork();
     backdrop.hidden = true;
   };
 
@@ -404,14 +434,19 @@ function mountPortfolioAnalystDrawer(): void {
   });
 
   cancelBtn.addEventListener('click', () => {
-    activeAbort?.abort();
+    activeAnalysisAbort?.abort();
   });
 
   runBtn.addEventListener('click', async () => {
-    if (activeAbort) return;
+    if (activeAnalysisAbort) return;
+    const runAccountEpoch = shellLifecycle.getAccountEpoch();
+    const runSnapshotEpoch = snapshotEpoch;
     setNotice(null);
     if (!latestSnapshot) {
       await loadSnapshot();
+      if (!shellLifecycle.isCurrentEpoch(runAccountEpoch) || snapshotEpoch !== runSnapshotEpoch || backdrop.hidden) {
+        return;
+      }
     }
     if (!latestSnapshot) {
       setNotice('Could not read live Wealthfolio portfolio.', true);
@@ -419,7 +454,7 @@ function mountPortfolioAnalystDrawer(): void {
     }
 
     const controller = new AbortController();
-    activeAbort = controller;
+    activeAnalysisAbort = controller;
     runBtn.disabled = true;
     cancelBtn.hidden = false;
     outputBox.hidden = false;
@@ -431,9 +466,23 @@ function mountPortfolioAnalystDrawer(): void {
         snapshot: latestSnapshot,
         signal: controller.signal,
         onDelta: (text) => {
-          outputBox.textContent = text;
+          if (
+            !controller.signal.aborted
+            && shellLifecycle.isCurrentEpoch(runAccountEpoch)
+            && snapshotEpoch === runSnapshotEpoch
+          ) {
+            outputBox.textContent = text;
+          }
         },
       });
+
+      if (
+        controller.signal.aborted
+        || !shellLifecycle.isCurrentEpoch(runAccountEpoch)
+        || snapshotEpoch !== runSnapshotEpoch
+      ) {
+        return;
+      }
 
       if (result.status === 'completed') {
         outputBox.textContent = result.text;
@@ -448,19 +497,34 @@ function mountPortfolioAnalystDrawer(): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'AI portfolio analysis failed.', true);
+      if (
+        !controller.signal.aborted
+        && shellLifecycle.isCurrentEpoch(runAccountEpoch)
+        && snapshotEpoch === runSnapshotEpoch
+      ) {
+        setNotice(error instanceof Error ? error.message : 'AI portfolio analysis failed.', true);
+      }
     } finally {
-      activeAbort = null;
-      runBtn.disabled = false;
-      cancelBtn.hidden = true;
+      if (activeAnalysisAbort === controller) {
+        activeAnalysisAbort = null;
+        runBtn.disabled = false;
+        cancelBtn.hidden = true;
+      }
     }
   });
 
   discoverBtn.addEventListener('click', async () => {
+    const reqEpoch = shellLifecycle.getAccountEpoch();
+    activeLedgerAbort?.abort();
+    const controller = new AbortController();
+    activeLedgerAbort = controller;
     discoverBtn.disabled = true;
     ledgerStatus.textContent = 'Checking connected ezBookkeeping ledgers...';
     try {
-      const resp = await listEzBookkeepingTargets();
+      const resp = await listEzBookkeepingTargets({ signal: controller.signal });
+      if (controller.signal.aborted || !shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        return;
+      }
       if (!resp.ok) {
         ledgerStatus.textContent = resp.message;
         return;
@@ -470,9 +534,14 @@ function mountPortfolioAnalystDrawer(): void {
         ? `Found ${resp.targets.length} ezBookkeeping ledger target(s).`
         : 'No ezBookkeeping ledger is currently open in Nimi.';
     } catch (error) {
-      ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not query ezBookkeeping targets.';
+      if (!controller.signal.aborted && shellLifecycle.isCurrentEpoch(reqEpoch)) {
+        ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not query ezBookkeeping targets.';
+      }
     } finally {
-      discoverBtn.disabled = false;
+      if (activeLedgerAbort === controller) {
+        activeLedgerAbort = null;
+        discoverBtn.disabled = false;
+      }
     }
   });
 
@@ -482,6 +551,11 @@ function mountPortfolioAnalystDrawer(): void {
       ledgerStatus.textContent = 'Select a syncable activity first.';
       return;
     }
+    const reqEpoch = shellLifecycle.getAccountEpoch();
+    const reqSnapshotEpoch = snapshotEpoch;
+    activeLedgerAbort?.abort();
+    const controller = new AbortController();
+    activeLedgerAbort = controller;
     recordBtn.disabled = true;
     ledgerStatus.textContent = `Recording ${selected.activityType} in ezBookkeeping...`;
     try {
@@ -489,7 +563,15 @@ function mountPortfolioAnalystDrawer(): void {
         activity: selected,
         date: dateInput.value || selected.date,
         ...(boundLedgerTargetRef !== undefined ? { preferredTargetRef: boundLedgerTargetRef } : {}),
+        signal: controller.signal,
       });
+      if (
+        controller.signal.aborted
+        || !shellLifecycle.isCurrentEpoch(reqEpoch)
+        || snapshotEpoch !== reqSnapshotEpoch
+      ) {
+        return;
+      }
       if (outcome.status === 'completed') {
         boundLedgerTargetRef = outcome.targetRef;
         ledgerStatus.textContent = `Recorded ${outcome.entry.amount.toFixed(2)} ${outcome.entry.currency} in ${outcome.entry.accountName || 'ezBookkeeping'}.`;
@@ -499,9 +581,18 @@ function mountPortfolioAnalystDrawer(): void {
         ledgerStatus.textContent = outcome.message;
       }
     } catch (error) {
-      ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not sync entry to ezBookkeeping.';
+      if (
+        !controller.signal.aborted
+        && shellLifecycle.isCurrentEpoch(reqEpoch)
+        && snapshotEpoch === reqSnapshotEpoch
+      ) {
+        ledgerStatus.textContent = error instanceof Error ? error.message : 'Could not sync entry to ezBookkeeping.';
+      }
     } finally {
-      recordBtn.disabled = false;
+      if (activeLedgerAbort === controller) {
+        activeLedgerAbort = null;
+        recordBtn.disabled = syncableActivities.length === 0;
+      }
     }
   });
 }
@@ -510,8 +601,8 @@ function boot(): void {
   if (isEmbeddedOrSandboxPage()) {
     return;
   }
-  initNimiShellForWealthfolio();
-  mountPortfolioAnalystDrawer();
+  const shell = initNimiShellForWealthfolio();
+  mountPortfolioAnalystDrawer(shell);
 }
 
 if (document.readyState === 'loading') {
