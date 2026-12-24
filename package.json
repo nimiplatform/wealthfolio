@@ -12,7 +12,7 @@
     "url": "git+https://github.com/nimiplatform/wealthfolio.git"
   },
   "bugs": {
-    "url": "https://github.com/nimiplatform/wealthfolio/issues"
+    "url": "https://github.com/nimiplatform/nimi/issues"
   },
   "packageManager": "pnpm@10.34.9",
   "engines": {

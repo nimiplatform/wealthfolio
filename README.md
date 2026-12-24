@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [wealthfolio/wealthfolio](https://github.com/wealthfolio/wealthfolio)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/nimi/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Wealthfolio for Nimi
 
 Native Nimi Desktop adaptation of real upstream [Wealthfolio](https://github.com/afadil/wealthfolio) (`v3.14.0`, AGPL-3.0), running the authentic Rust Axum + SQLite/Diesel `wealthfolio-server` backend and React/Vite `apps/frontend` web application inside a Nimi Electron `native` shell.

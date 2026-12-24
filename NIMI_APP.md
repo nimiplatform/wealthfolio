@@ -30,4 +30,4 @@ Track investments, net worth, multi-account holdings, dividends, financial goals
 - AI Portfolio Analyst output is informational only and does not constitute licensed financial, tax, or investment advice.
 - SQLCipher database-at-rest encryption and password-protected `.wfbackup` portable archives are not enabled in this plain-SQLite local build; use standard plaintext `.db` backups or OS-level disk encryption (BitLocker / FileVault) for at-rest protection.
 - Syncing cashflows to ezBookkeeping requires ezBookkeeping to be open in Nimi with integration permission granted.
-- Adapted from the AGPL-3.0-licensed [Wealthfolio](https://github.com/afadil/wealthfolio) project by Ayoub Fadil (`afadil`) and contributors. Wealthfolio is a trademark of Teymz Inc. Report Nimi adaptation issues at [nimiplatform/wealthfolio](https://github.com/nimiplatform/wealthfolio/issues).
+- Adapted from the AGPL-3.0-licensed [Wealthfolio](https://github.com/afadil/wealthfolio) project by Ayoub Fadil (`afadil`) and contributors. Wealthfolio is a trademark of Teymz Inc. Report Nimi adaptation issues on the [Nimi issue tracker](https://github.com/nimiplatform/nimi/issues).
